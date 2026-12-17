@@ -1,0 +1,284 @@
+# LifeScheduler configuration
+#
+# Edit this file, then choose "Reload config" in the tray menu (or restart the app).
+# Times are 24-hour "HH:MM". The day starts at `day_boundary`, so "00:30" means half past
+# midnight at the end of the same day. If the file has an error, the app keeps running with
+# the built-in defaults and the log names the line.
+
+# ---------------------------------------------------------------------------------------------
+# General settings
+# ---------------------------------------------------------------------------------------------
+[settings]
+sample_interval_seconds = 2       # how often the foreground window is checked
+idle_threshold_minutes  = 5       # no input for this long = idle
+day_boundary            = "04:00" # a "day" runs from 04:00 to 04:00
+week_starts_on          = "Monday"
+bedtime                 = "23:30" # nothing is planned after this
+bedtime_final_nudge     = "00:00" # last reminder to stop
+block_step_minutes      = 15      # plan blocks snap to this
+block_max_minutes       = 90      # longer blocks are split
+
+# ---------------------------------------------------------------------------------------------
+# Fixed blocks: same time every day, never moved by the planner
+# ---------------------------------------------------------------------------------------------
+[fixed]
+lunch  = { start = "12:30", end = "13:30" }
+dinner = { start = "20:00", end = "21:00" }
+
+# ---------------------------------------------------------------------------------------------
+# Work-from-home days
+# ---------------------------------------------------------------------------------------------
+[wfh]
+work_start                = "11:00"
+work_end_prompt           = "18:00" # first "Has your workday ended?" question
+work_end_reprompt_minutes = 30      # asked again this often until answered
+
+[work_mode]
+still_working_reminder_minutes = 60 # "Still working?" while Work Mode is on
+
+# ---------------------------------------------------------------------------------------------
+# Categories
+#   kind = "productive" -> has a weekly target and gets planned
+#   kind = "allowance"  -> a daily amount per day type (wfh / evening / weekend / day_off)
+#   kind = "passive"    -> tracked only, never planned
+# Work, Away, Uncategorized and Device off are built in and can't be defined here.
+# ---------------------------------------------------------------------------------------------
+[[category]]
+name = "Projects"
+kind = "productive"
+weekly_target_hours = 12
+color = "#4E79A7"
+
+[[category]]
+name = "LeetCode"
+kind = "productive"
+weekly_target_hours = 4
+color = "#F28E2B"
+
+[[category]]
+name = "Job prep"
+kind = "productive"
+weekly_target_hours = 2
+color = "#76B7B2"
+
+[[category]]
+name = "English"
+kind = "productive"
+group = "Languages"
+weekly_target_hours = 1.5
+color = "#59A14F"
+
+[[category]]
+name = "Japanese"
+kind = "productive"
+group = "Languages"
+weekly_target_hours = 1
+color = "#EDC948"
+
+[[category]]
+name = "Hindi"
+kind = "productive"
+group = "Languages"
+weekly_target_hours = 1
+color = "#B07AA1"
+
+[[category]]
+name = "German"
+kind = "productive"
+group = "Languages"
+weekly_target_hours = 0.33   # about 20 minutes
+color = "#FF9DA7"
+enabled = false              # set to true to plan it
+
+[[category]]
+name = "Games"
+kind = "allowance"
+daily_minutes = { wfh = 60, evening = 60, weekend = 120, day_off = 120 }
+color = "#E15759"
+
+[[category]]
+name = "Entertainment"
+kind = "passive"
+color = "#9C755F"
+
+# ---------------------------------------------------------------------------------------------
+# Priority: highest first. The focus picked when starting the day moves one to the top.
+# ---------------------------------------------------------------------------------------------
+[priority]
+default = ["Projects", "LeetCode", "Job prep", "English", "Japanese", "Hindi", "German"]
+
+# ---------------------------------------------------------------------------------------------
+# Day templates: the shape of the ideal day for each day type.
+#   from / until : time range ("from" missing = when the day starts, "until" missing = bedtime)
+#   slot = {}                         -> filled by priority
+#   slot = { prefer = "LeetCode" }    -> goes to that category if it still needs time today
+#   slot = { prefer_group = "..." }   -> shared between that group's categories
+#   allowance = "Games"               -> the allowance for this day type
+#   free = true                       -> not planned (still tracked)
+#   work = true                       -> working hours
+# Lunch and dinner come from [fixed] above and are not listed here.
+# ---------------------------------------------------------------------------------------------
+
+# Evening: weekday after work in the office.
+[[template.evening]]
+until = "19:00"
+slot = { prefer_group = "Languages" }
+
+[[template.evening]]
+from = "19:00"
+until = "20:00"
+slot = { prefer = "LeetCode" }
+
+[[template.evening]]
+from = "21:00"
+until = "22:00"
+allowance = "Games"
+
+[[template.evening]]
+from = "22:00"
+slot = { prefer = "Projects" }
+
+# Work from home: tasks before work if the day starts early, then the evening shape.
+# 18:00 is the expected end of work; the real end is when you confirm it.
+[[template.wfh]]
+until = "11:00"
+slot = {}
+
+[[template.wfh]]
+from = "11:00"
+until = "18:00"
+work = true
+
+[[template.wfh]]
+from = "18:00"
+until = "19:00"
+slot = { prefer_group = "Languages" }
+
+[[template.wfh]]
+from = "19:00"
+until = "20:00"
+slot = { prefer = "LeetCode" }
+
+[[template.wfh]]
+from = "21:00"
+until = "22:00"
+allowance = "Games"
+
+[[template.wfh]]
+from = "22:00"
+slot = { prefer = "Projects" }
+
+# Weekend: a normal plan with more task time and free time for chores and going out.
+[[template.weekend]]
+until = "12:30"
+slot = {}
+
+[[template.weekend]]
+from = "13:30"
+until = "17:00"
+slot = {}
+
+[[template.weekend]]
+from = "17:00"
+until = "20:00"
+free = true
+
+[[template.weekend]]
+from = "21:00"
+until = "23:00"
+allowance = "Games"
+
+[[template.weekend]]
+from = "23:00"
+slot = { prefer_group = "Languages" }
+
+# Day off: a light plan, one hour of the top-priority task and the rest free.
+[[template.day_off]]
+until = "12:30"
+free = true
+
+[[template.day_off]]
+from = "13:30"
+until = "14:30"
+slot = {}
+
+[[template.day_off]]
+from = "14:30"
+until = "20:00"
+free = true
+
+[[template.day_off]]
+from = "21:00"
+until = "23:00"
+allowance = "Games"
+
+[[template.day_off]]
+from = "23:00"
+free = true
+
+# ---------------------------------------------------------------------------------------------
+# Rules: which window belongs to which category. Tried top to bottom; the first match wins.
+# Matching is case-insensitive.
+#   exe            = ["Code.exe"]        -> the program's file name
+#   title_contains = ["LeetCode"]        -> text anywhere in the window title
+#   title_regex    = "..."               -> a regular expression on the title
+# When both exe and a title matcher are given, both must match.
+# Windows that match no rule are "Uncategorized"; add rules for them over time.
+# ---------------------------------------------------------------------------------------------
+[[rule]]
+category = "LeetCode"
+exe = ["firefox.exe"]
+title_contains = ["LeetCode"]
+
+[[rule]]
+category = "Job prep"
+exe = ["firefox.exe"]
+title_contains = ["LinkedIn", "Glassdoor", "Relocate.me", "Landing.jobs"]
+
+[[rule]]
+category = "English"
+exe = ["firefox.exe"]
+title_contains = ["Vocabulary", "Merriam-Webster", "Cambridge Dictionary"]
+
+[[rule]]
+category = "Japanese"
+exe = ["firefox.exe"]
+title_contains = ["Duolingo", "Jisho", "WaniKani", "Bunpro"]
+
+[[rule]]
+category = "Hindi"
+exe = ["firefox.exe"]
+title_contains = ["Hindi"]
+
+[[rule]]
+name = "Projects apps"
+category = "Projects"
+exe = ["Code.exe", "devenv.exe", "Claude.exe", "WindowsTerminal.exe"]
+
+[[rule]]
+name = "Projects browser"
+category = "Projects"
+exe = ["firefox.exe"]
+title_contains = ["GitHub", "Stack Overflow", "docs.rs", "crates.io", "Claude", "Google Search", "DuckDuckGo"]
+
+[[rule]]
+name = "Games apps"
+category = "Games"
+exe = ["steam.exe", "steamwebhelper.exe", "GenshinImpact.exe", "YuanShen.exe"]
+
+[[rule]]
+# Fallback when the game's file name can't be read.
+name = "Genshin by title"
+category = "Games"
+title_contains = ["Genshin Impact"]
+
+[[rule]]
+name = "Entertainment apps"
+category = "Entertainment"
+exe = ["Spotify.exe", "Discord.exe"]
+
+[[rule]]
+name = "Entertainment browser"
+category = "Entertainment"
+exe = ["firefox.exe"]
+title_contains = ["YouTube", "Netflix", "Prime Video", "Twitch", "Hotstar"]

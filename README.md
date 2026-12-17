@@ -1,0 +1,58 @@
+# LifeScheduler
+
+A local-only Windows tray app that tracks which app is in the foreground and how long you're idle,
+maps that time to categories with rules you write in a TOML file, and plans your day from the moment
+you start it. It never touches the network.
+
+> Status: early skeleton. The tray icon, the config file and the database are set up; tracking and
+> planning are not built yet.
+
+## Requirements
+
+- Windows 10/11
+- [Rust](https://rustup.rs) (stable, MSVC toolchain). `rust-toolchain.toml` selects the channel and components.
+- Visual Studio Build Tools with the "Desktop development with C++" workload (MSVC linker + Windows SDK)
+
+```powershell
+winget install Rustlang.Rustup
+rustup default stable-msvc
+```
+
+## Build and run
+
+```powershell
+cargo build                      # debug build
+cargo build --release            # target\release\lifescheduler.exe
+cargo run                        # start the tray app
+```
+
+On first run the app creates `%APPDATA%\LifeScheduler\` with:
+
+| File | Contents |
+|---|---|
+| `config.toml` | Categories, rules, targets and day templates. Edit it by hand. |
+| `data.db` | SQLite database (WAL mode). |
+| `logs\lifescheduler.YYYY-MM-DD.log` | Daily log files; the last 14 are kept. |
+
+Only one copy runs at a time; starting a second one exits immediately.
+
+## Test and lint
+
+```powershell
+./scripts/check.ps1              # fmt check + clippy (warnings are errors) + all tests
+cargo test                       # all tests
+cargo test -p lifescheduler-core # one crate
+cargo fmt                        # format the code
+```
+
+CI runs the same checks on `windows-latest` for every push and pull request to `main`.
+
+## Layout
+
+| Crate | Package | Role |
+|---|---|---|
+| `crates/core` | `lifescheduler-core` | Pure logic: config, classification, spans, day state, planner. No Windows, no SQLite, no clock. |
+| `crates/storage` | `lifescheduler-storage` | SQLite schema, migrations and queries. |
+| `crates/app` | `lifescheduler-app` | The `lifescheduler.exe` binary: tray, Windows APIs, logging. |
+
+`core` and `storage` build and test on any OS. `app` only runs on Windows.
