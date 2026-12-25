@@ -24,7 +24,13 @@ rustup default stable-msvc
 cargo build                      # debug build
 cargo build --release            # target\release\lifescheduler.exe
 cargo run                        # start the tray app
+cargo run -- --probe             # log what the activity probes see, every 2 s
 ```
+
+`--probe` is a diagnostic mode: it appends one line every 2 seconds to
+`%APPDATA%\LifeScheduler\probe.log` with the foreground program, window title, idle time,
+full-screen checks, the "keep display on" state and the lock state. It has no tray icon; stop it
+with `Stop-Process -Name lifescheduler`. The file contains window titles, so keep it private.
 
 On first run the app creates `%APPDATA%\LifeScheduler\` with:
 

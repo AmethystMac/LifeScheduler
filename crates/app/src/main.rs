@@ -13,11 +13,14 @@ mod daemon;
 mod logging;
 mod paths;
 mod platform;
+#[cfg(windows)]
+mod probe;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     match cli::parse(std::env::args().skip(1))? {
         cli::Mode::Daemon => daemon::run(),
+        cli::Mode::Probe => probe::run(),
     }
 }
 
