@@ -9,6 +9,7 @@ use std::fmt;
 use serde::Deserialize;
 use toml::Spanned;
 
+use crate::classify::Classifier;
 use crate::time::ClockTime;
 
 /// The config written on first run and used whenever the user's file is invalid.
@@ -32,6 +33,9 @@ pub struct Config {
     pub templates: Templates,
     #[serde(rename = "rule", default)]
     pub rules: Vec<Rule>,
+    /// `rules` prepared once at load: text lowercased, regexes compiled.
+    #[serde(skip)]
+    classifier: Classifier,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -183,7 +187,7 @@ pub struct Rule {
     pub exe: Vec<String>,
     #[serde(default)]
     pub title_contains: Vec<String>,
-    pub title_regex: Option<String>,
+    pub title_regex: Option<Spanned<String>>,
 }
 
 /// One thing wrong with a config file.
@@ -221,7 +225,7 @@ fn join_problems(problems: &[Problem]) -> String {
 impl Config {
     /// Parses and validates a TOML config.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
-        let config: Config = toml::from_str(text).map_err(|e| ConfigError {
+        let mut config: Config = toml::from_str(text).map_err(|e| ConfigError {
             problems: vec![Problem {
                 line: e.span().map(|span| line_at(text, span.start)),
                 message: e.message().trim().to_string(),
@@ -232,12 +236,24 @@ impl Config {
             problems: Vec::new(),
         }
         .run(&config);
+        match Classifier::from_rules(&config.rules) {
+            Ok(classifier) => config.classifier = classifier,
+            Err(bad) => problems.extend(bad.into_iter().map(|b| Problem {
+                line: Some(line_at(text, b.offset)),
+                message: b.message,
+            })),
+        }
         if problems.is_empty() {
             Ok(config)
         } else {
             problems.sort_by_key(|p| p.line);
             Err(ConfigError { problems })
         }
+    }
+
+    /// The rules, ready to classify samples.
+    pub fn classifier(&self) -> &Classifier {
+        &self.classifier
     }
 
     /// The built-in default config.
