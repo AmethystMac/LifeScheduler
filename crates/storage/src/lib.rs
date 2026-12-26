@@ -1,6 +1,7 @@
 //! SQLite storage for LifeScheduler.
 #![forbid(unsafe_code)]
 
+mod events;
 mod migrations;
 mod spans;
 
@@ -9,6 +10,7 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 
+pub use events::SystemEvent;
 pub use migrations::SCHEMA_VERSION;
 pub use spans::{AppTotal, CategoryTotal, TitleTotal};
 

@@ -91,6 +91,13 @@ impl Db {
         Ok(spans)
     }
 
+    /// When the latest stored span ends, or `None` when nothing is stored.
+    pub fn last_span_end(&self) -> Result<Option<i64>, StorageError> {
+        Ok(self
+            .conn
+            .query_row("SELECT MAX(end_at) FROM span", [], |row| row.get(0))?)
+    }
+
     /// Time per category on a logical date, longest first.
     pub fn category_totals(&self, date: NaiveDate) -> Result<Vec<CategoryTotal>, StorageError> {
         self.totals(

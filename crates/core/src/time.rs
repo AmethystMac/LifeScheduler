@@ -4,6 +4,7 @@ use std::fmt;
 
 use chrono::{
     DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone,
+    Timelike,
 };
 use serde::{Deserialize, Deserializer, de};
 
@@ -64,6 +65,14 @@ impl<'de> Deserialize<'de> for ClockTime {
             ))
         })
     }
+}
+
+/// The local wall-clock time of a moment. `None` for a timestamp outside chrono's range.
+pub fn local_clock_time<Tz: TimeZone>(at: i64, tz: &Tz) -> Option<ClockTime> {
+    let utc = DateTime::from_timestamp(at, 0)?.naive_utc();
+    let local = utc.checked_add_offset(tz.offset_from_utc_datetime(&utc).fix())?;
+    let minutes = u16::try_from(local.hour() * 60 + local.minute()).ok()?;
+    Some(ClockTime { minutes })
 }
 
 /// The logical date of a moment: its local date, where times before `boundary` (e.g. 04:00)

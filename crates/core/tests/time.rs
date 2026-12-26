@@ -1,5 +1,5 @@
 use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use lifescheduler_core::time::{ClockTime, logical_date, logical_day_start};
+use lifescheduler_core::time::{ClockTime, local_clock_time, logical_date, logical_day_start};
 
 #[test]
 fn parses_valid_hhmm() {
@@ -231,4 +231,17 @@ fn the_date_never_goes_back_when_the_clocks_change_at_the_boundary() {
             );
         }
     }
+}
+
+#[test]
+fn local_clock_time_uses_the_time_zone_and_drops_seconds() {
+    let at = local(2026, 12, 27, 0, 30, 59);
+    assert_eq!(local_clock_time(at, &plus_one()), ClockTime::parse("00:30"));
+    // The same moment is still the evening before in UTC.
+    assert_eq!(local_clock_time(at, &Utc), ClockTime::parse("23:30"));
+}
+
+#[test]
+fn local_clock_time_of_an_impossible_timestamp_is_none() {
+    assert_eq!(local_clock_time(i64::MAX, &Utc), None);
 }

@@ -106,6 +106,15 @@ pub fn notification_state() -> ::windows::core::Result<String> {
     Ok(notification_state_name(state.0))
 }
 
+/// Whether that state (its short name) means something full-screen is in front. This catches
+/// programs the window's size misses, e.g. Firefox.
+pub fn means_fullscreen(notification_state: &str) -> bool {
+    matches!(
+        notification_state,
+        "busy" | "d3d_fullscreen" | "presentation"
+    )
+}
+
 /// Short name for a `QUERY_USER_NOTIFICATION_STATE` value.
 pub fn notification_state_name(value: i32) -> String {
     let name = match value {
@@ -243,5 +252,13 @@ mod tests {
     fn system_calls_succeed() {
         system_execution_state().unwrap();
         notification_state().unwrap();
+    }
+
+    #[test]
+    fn full_screen_states_are_busy_game_and_presentation() {
+        let fullscreen: Vec<i32> = (0..=8)
+            .filter(|&value| means_fullscreen(&notification_state_name(value)))
+            .collect();
+        assert_eq!(fullscreen, [2, 3, 4]);
     }
 }

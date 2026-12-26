@@ -276,3 +276,18 @@ fn unreadable_state_is_an_error_not_a_panic() {
         })
     ));
 }
+
+#[test]
+fn last_span_end_is_none_until_something_is_stored() {
+    assert_eq!(db_with(&[]).last_span_end().unwrap(), None);
+}
+
+#[test]
+fn last_span_end_is_the_latest_end_on_any_date() {
+    let next_day = Span {
+        logical_date: day(18),
+        ..away(200, 350)
+    };
+    let db = db_with(&[next_day, away(100, 200)]);
+    assert_eq!(db.last_span_end().unwrap(), Some(350));
+}

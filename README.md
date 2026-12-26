@@ -4,8 +4,8 @@ A local-only Windows tray app that tracks which app is in the foreground and how
 maps that time to categories with rules you write in a TOML file, and plans your day from the moment
 you start it. It never touches the network.
 
-> Status: early skeleton. The tray icon, the config file and the database are set up; tracking and
-> planning are not built yet.
+> Status: early. The app tracks your activity in the background and saves it to the database.
+> Planning, notifications and the windows that show your day are not built yet.
 
 ## Requirements
 
@@ -23,7 +23,7 @@ rustup default stable-msvc
 ```powershell
 cargo build                      # debug build
 cargo build --release            # target\release\lifescheduler.exe
-cargo run                        # start the tray app
+cargo run                        # start the tray app and track until you choose Quit
 cargo run -- --probe             # log what the activity probes see, every 2 s
 ```
 
@@ -37,7 +37,7 @@ On first run the app creates `%APPDATA%\LifeScheduler\` with:
 | File | Contents |
 |---|---|
 | `config.toml` | Categories, rules, targets and day templates. Edit it by hand. |
-| `data.db` | SQLite database (WAL mode). |
+| `data.db` | SQLite database (WAL mode) with your tracked time, including window titles. |
 | `logs\lifescheduler.YYYY-MM-DD.log` | Daily log files; the last 14 are kept. |
 
 Only one copy runs at a time; starting a second one exits immediately.

@@ -52,6 +52,14 @@ impl<Tz: TimeZone> SpanBuilder<Tz> {
         }
     }
 
+    /// Makes the time from `end_at`, where an earlier run stopped, until the first sample count
+    /// as Device off. Call it before the first sample.
+    pub fn continuing_from(mut self, end_at: i64) -> Self {
+        self.open = logical_date(end_at, &self.tz, self.day_boundary)
+            .map(|date| Look::DEVICE_OFF.span_starting(end_at, date));
+        self
+    }
+
     /// Adds a sample and its verdict, and returns the spans this closed, oldest first. A sample
     /// that isn't newer than the last one (the clock was set back) is ignored.
     pub fn push(&mut self, sample: &Sample, activity: &Activity<'_>) -> Vec<Span> {

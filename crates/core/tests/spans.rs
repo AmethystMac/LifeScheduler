@@ -502,3 +502,59 @@ fn a_whole_evening_adds_up_to_wall_time() {
         assert!(span.end_at <= cut || span.start_at >= cut, "{span:?}");
     }
 }
+
+#[test]
+fn time_since_an_earlier_run_is_device_off() {
+    let (stopped, started) = (at(26, 18, 0), at(26, 20, 0));
+    let mut b = builder().continuing_from(stopped);
+    let mut spans = feed(&mut b, started, started + MINUTE, coding());
+    spans.extend(b.finish());
+    assert_covers(&spans, stopped, started + MINUTE);
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].state, ActivityState::DeviceOff);
+    assert_eq!(spans[0].category, DEVICE_OFF);
+    assert_eq!(range(&spans[0]), (stopped, started));
+    assert_eq!(spans[1].category, "Projects");
+}
+
+#[test]
+fn a_quick_restart_is_device_off_only_until_the_first_sample() {
+    let stopped = at(26, 20, 0);
+    let mut b = builder().continuing_from(stopped);
+    let mut spans = feed(&mut b, stopped + 3, stopped + 3 + MINUTE, coding());
+    spans.extend(b.finish());
+    assert_covers(&spans, stopped, stopped + 3 + MINUTE);
+    assert_eq!(range(&spans[0]), (stopped, stopped + 3));
+    assert_eq!(spans[0].state, ActivityState::DeviceOff);
+}
+
+#[test]
+fn time_since_an_earlier_run_is_split_at_every_day_boundary() {
+    let (stopped, started) = (at(24, 23, 0), at(26, 9, 0));
+    let mut b = builder().continuing_from(stopped);
+    let spans = push(&mut b, started, coding());
+    assert_covers(&spans, stopped, started);
+    let dates: Vec<_> = spans.iter().map(|s| s.logical_date).collect();
+    assert_eq!(dates, [december(24), december(25), december(26)]);
+    assert!(spans.iter().all(|s| s.state == ActivityState::DeviceOff));
+}
+
+#[test]
+fn idle_time_never_reaches_back_into_an_earlier_run() {
+    let (stopped, started) = (at(26, 18, 0), at(26, 20, 0));
+    let mut b = builder().continuing_from(stopped);
+    // The last input was before the app stopped.
+    let spans = push(&mut b, started, away(coding(), stopped - HOUR));
+    assert_eq!(
+        spans.iter().map(range).collect::<Vec<_>>(),
+        [(stopped, started)]
+    );
+    assert_eq!(spans[0].state, ActivityState::DeviceOff);
+}
+
+#[test]
+fn nothing_is_open_before_the_first_sample_after_an_earlier_run() {
+    let b = builder().continuing_from(at(26, 18, 0));
+    assert_eq!(b.open(), None);
+    assert_eq!(b.finish(), None);
+}

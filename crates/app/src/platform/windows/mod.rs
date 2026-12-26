@@ -1,5 +1,6 @@
 //! Win32 implementations.
 
+pub mod activity_probe;
 pub mod clock;
 pub mod foreground;
 pub mod idle;
