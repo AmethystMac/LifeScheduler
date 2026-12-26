@@ -2,7 +2,6 @@
 
 mod engine;
 mod events;
-mod icon;
 mod tray;
 
 use std::path::Path;
@@ -16,7 +15,9 @@ use tracing::{error, info, warn};
 
 use self::engine::{Engine, EngineHandle};
 use self::tray::{MenuChoice, Tray};
+use crate::cli::View;
 use crate::config_file::{self, ConfigFileError, LoadedConfig};
+use crate::icon;
 use crate::logging;
 use crate::paths::AppPaths;
 use crate::platform::windows::activity_probe::WindowsProbe;
@@ -66,6 +67,7 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
         while let Some(choice) = tray.next_choice() {
             info!(?choice, "chosen from the tray");
             match choice {
+                MenuChoice::OpenToday => open_window(View::Today),
                 MenuChoice::ReloadConfig => reload(&paths.config_file, &engine, &tray, &notifier),
                 MenuChoice::OpenConfigFile => open_config_file(&paths.config_file),
                 MenuChoice::Quit => {
@@ -187,6 +189,15 @@ fn create_notifier(paths: &AppPaths) -> WindowsNotifier {
             ClickAction::OpenConfigFile => open_config_file(&config_file),
         }
     })
+}
+
+/// Shows `view` in a process of its own. That process sees to it that only one window is open.
+fn open_window(view: View) {
+    let started =
+        std::env::current_exe().and_then(|exe| Command::new(exe).args(view.args()).spawn());
+    if let Err(e) = started {
+        error!(?view, "could not open the window: {e}");
+    }
 }
 
 /// Handles *Open config file*. Uses Notepad because Windows often has no app set for `.toml`.

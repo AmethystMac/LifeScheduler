@@ -7,6 +7,9 @@ use ::windows::core::HSTRING;
 /// Name of the mutex held by the running daemon. `Local\` scopes it to the user's session.
 pub const DAEMON_MUTEX_NAME: &str = r"Local\LifeScheduler.Daemon";
 
+/// Name of the mutex held by the process that shows a window.
+pub const UI_MUTEX_NAME: &str = r"Local\LifeScheduler.Ui";
+
 /// Holds the named mutex while alive; dropping it lets another copy start.
 pub struct SingleInstance {
     handle: HANDLE,
@@ -66,7 +69,13 @@ mod tests {
     }
 
     #[test]
-    fn daemon_mutex_is_session_local() {
+    fn mutexes_are_session_local() {
         assert!(DAEMON_MUTEX_NAME.starts_with(r"Local\"));
+        assert!(UI_MUTEX_NAME.starts_with(r"Local\"));
+    }
+
+    #[test]
+    fn the_daemon_and_a_window_can_run_at_the_same_time() {
+        assert_ne!(DAEMON_MUTEX_NAME, UI_MUTEX_NAME);
     }
 }

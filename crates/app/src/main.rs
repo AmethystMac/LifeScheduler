@@ -10,17 +10,22 @@ mod cli;
 mod config_file;
 #[cfg(windows)]
 mod daemon;
+#[cfg(windows)]
+mod icon;
 mod logging;
 mod paths;
 mod platform;
 #[cfg(windows)]
 mod probe;
+#[cfg(windows)]
+mod ui;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     match cli::parse(std::env::args().skip(1))? {
         cli::Mode::Daemon => daemon::run(),
         cli::Mode::Probe => probe::run(),
+        cli::Mode::Ui(view) => ui::run(view),
     }
 }
 

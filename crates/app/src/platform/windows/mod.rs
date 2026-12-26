@@ -9,3 +9,4 @@ pub mod message_loop;
 pub mod notify;
 pub mod session;
 pub mod single_instance;
+pub mod ui_window;

@@ -4,7 +4,7 @@ use anyhow::Context;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use super::icon;
+use crate::icon;
 
 const ICON_SIZE: u32 = 32;
 const APP_NAME: &str = "LifeScheduler";
@@ -37,6 +37,7 @@ pub fn tooltip(config_problem: Option<&str>) -> String {
 /// What the user can choose from the tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuChoice {
+    OpenToday,
     ReloadConfig,
     OpenConfigFile,
     Quit,
@@ -55,6 +56,7 @@ impl Tray {
         let menu = Menu::new();
         let mut choices = Vec::new();
         for (label, choice) in [
+            ("Open Today", MenuChoice::OpenToday),
             ("Reload config", MenuChoice::ReloadConfig),
             ("Open config file", MenuChoice::OpenConfigFile),
             ("Quit", MenuChoice::Quit),

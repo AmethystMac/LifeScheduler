@@ -1,10 +1,10 @@
-//! The tray icon image, drawn in code until a real `.ico` asset exists.
+//! The app's icon, drawn in code until a real `.ico` asset exists.
 
 /// Fill colour of the icon (opaque RGB).
 pub const ICON_COLOR: [u8; 3] = [0x4E, 0x79, 0xA7];
 
 /// The same circle as a PNG file, for places where Windows wants a file.
-pub const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// RGBA pixels of a filled circle on a transparent square, `size` × `size`.
 pub fn circle_rgba(size: u32) -> Vec<u8> {

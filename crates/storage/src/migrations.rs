@@ -20,8 +20,20 @@ pub(crate) fn current_version(conn: &Connection) -> Result<u32, StorageError> {
     Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
-/// Applies every migration newer than the database's current version.
-pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
+/// Fails unless the database has exactly the schema this build understands.
+pub(crate) fn check_up_to_date(conn: &Connection) -> Result<(), StorageError> {
+    let found = check_not_too_new(conn)?;
+    if found < SCHEMA_VERSION {
+        return Err(StorageError::SchemaTooOld {
+            found,
+            needed: SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+/// Returns the current version, or an error if a newer build has already upgraded the database.
+fn check_not_too_new(conn: &Connection) -> Result<u32, StorageError> {
     let found = current_version(conn)?;
     if found > SCHEMA_VERSION {
         return Err(StorageError::SchemaTooNew {
@@ -29,6 +41,12 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
             supported: SCHEMA_VERSION,
         });
     }
+    Ok(found)
+}
+
+/// Applies every migration newer than the database's current version.
+pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
+    let found = check_not_too_new(conn)?;
     for (index, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;

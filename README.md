@@ -5,8 +5,8 @@ maps that time to categories with rules you write in a TOML file, and plans your
 you start it. It never touches the network.
 
 > Status: early. The app tracks your activity in the background and saves it to the database.
-> Notifications so far only report a broken config. Planning and the windows that show your day are
-> not built yet.
+> A first, plain window shows today's time per category. Notifications so far only report a broken
+> config. Planning is not built yet.
 
 ## Requirements
 
@@ -25,6 +25,7 @@ rustup default stable-msvc
 cargo build                      # debug build
 cargo build --release            # target\release\lifescheduler.exe
 cargo run                        # start the tray app and track until you choose Quit
+cargo run -- --ui today          # show the Today window without the tray app
 cargo run -- --probe             # log what the activity probes see, every 2 s
 ```
 
@@ -51,6 +52,7 @@ The tray icon's menu:
 
 | Item | What it does |
 |---|---|
+| *Open Today* | Shows today's date, whether the day has been started and the time per category so far. The window updates every 2 seconds. It is a process of its own, so its memory is freed when you close it, and it stays open if you quit the tray app. Only one can be open; choosing it again brings that one to the front. |
 | *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using and a notification shows the first problem; click it to open the file. The icon's tooltip shows the problem too, and the log lists them all. |
 | *Open config file* | Opens `config.toml` in Notepad. |
 | *Quit* | Saves and stops tracking. |
@@ -72,6 +74,6 @@ CI runs the same checks on `windows-latest` for every push and pull request to `
 |---|---|---|
 | `crates/core` | `lifescheduler-core` | Pure logic: config, classification, spans, day state, planner. No Windows, no SQLite, no clock. |
 | `crates/storage` | `lifescheduler-storage` | SQLite schema, migrations and queries. |
-| `crates/app` | `lifescheduler-app` | The `lifescheduler.exe` binary: tray, Windows APIs, logging. |
+| `crates/app` | `lifescheduler-app` | The `lifescheduler.exe` binary: tray, windows, Windows APIs, logging. |
 
 `core` and `storage` build and test on any OS. `app` only runs on Windows.

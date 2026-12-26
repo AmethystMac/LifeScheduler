@@ -1,6 +1,7 @@
 //! SQLite storage for LifeScheduler.
 #![forbid(unsafe_code)]
 
+mod days;
 mod events;
 mod migrations;
 mod spans;
@@ -8,8 +9,9 @@ mod spans;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
+pub use days::StoredDay;
 pub use events::SystemEvent;
 pub use migrations::SCHEMA_VERSION;
 pub use spans::{AppTotal, CategoryTotal, TitleTotal};
@@ -26,6 +28,11 @@ pub enum StorageError {
          update LifeScheduler"
     )]
     SchemaTooNew { found: u32, supported: u32 },
+    #[error(
+        "database schema version {found} is older than this app needs ({needed}); \
+         start LifeScheduler to update it"
+    )]
+    SchemaTooOld { found: u32, needed: u32 },
     #[error("could not switch the database to WAL mode (journal_mode is {0})")]
     WalUnavailable(String),
     #[error("the database has an unreadable {column}: {value:?}")]
@@ -47,6 +54,16 @@ impl Db {
             return Err(StorageError::WalUnavailable(mode));
         }
         Self::prepare(conn)
+    }
+
+    /// Opens an existing database only for reading. It is never created or migrated here, so it must
+    /// already have the schema this build understands.
+    pub fn open_read_only(path: &Path) -> Result<Self, StorageError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        migrations::check_up_to_date(&conn)?;
+        Ok(Self { conn })
     }
 
     /// A private in-memory database with the full schema, for tests.
