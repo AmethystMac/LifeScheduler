@@ -42,6 +42,14 @@ On first run the app creates `%APPDATA%\LifeScheduler\` with:
 
 Only one copy runs at a time; starting a second one exits immediately.
 
+The tray icon's menu:
+
+| Item | What it does |
+|---|---|
+| *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using: hover over the icon to see the first problem; the log lists them all. |
+| *Open config file* | Opens `config.toml` in Notepad. |
+| *Quit* | Saves and stops tracking. |
+
 ## Test and lint
 
 ```powershell

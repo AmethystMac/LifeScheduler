@@ -8,6 +8,7 @@
 use chrono::{NaiveDate, TimeZone};
 
 use crate::activity::{Activity, ActivityState, Sample};
+use crate::classify::{Classifier, UNCATEGORIZED};
 use crate::time::{ClockTime, logical_date, logical_day_start};
 
 /// Built-in category for time without samples.
@@ -30,6 +31,23 @@ pub struct Span {
     pub rule: Option<String>,
 }
 
+impl Span {
+    /// Looks an Uncategorized span up again in `rules`. Returns whether that changed it. Spans
+    /// that already have a category are left alone, so editing the rules never rewrites history.
+    pub fn reclassify(&mut self, rules: &Classifier) -> bool {
+        if self.category != UNCATEGORIZED {
+            return false;
+        }
+        let found = rules.classify(self.exe.as_deref(), self.title.as_deref());
+        if found.category == self.category && found.rule == self.rule.as_deref() {
+            return false;
+        }
+        self.category = found.category.to_string();
+        self.rule = found.rule.map(str::to_string);
+        true
+    }
+}
+
 /// Builds spans from samples pushed in time order.
 #[derive(Debug)]
 pub struct SpanBuilder<Tz: TimeZone> {
@@ -47,7 +65,7 @@ impl<Tz: TimeZone> SpanBuilder<Tz> {
         Self {
             tz,
             day_boundary,
-            max_gap: 2 * i64::from(sample_interval_seconds),
+            max_gap: max_gap(sample_interval_seconds),
             open: None,
         }
     }
@@ -58,6 +76,36 @@ impl<Tz: TimeZone> SpanBuilder<Tz> {
         self.open = logical_date(end_at, &self.tz, self.day_boundary)
             .map(|date| Look::DEVICE_OFF.span_starting(end_at, date));
         self
+    }
+
+    /// Switches to new settings from the last sample on. Moving the day boundary closes the span
+    /// still growing, which is returned, and carries on with an equal one.
+    pub fn reconfigure(
+        &mut self,
+        sample_interval_seconds: u32,
+        day_boundary: ClockTime,
+    ) -> Option<Span> {
+        self.max_gap = max_gap(sample_interval_seconds);
+        if day_boundary == self.day_boundary {
+            return None;
+        }
+        self.day_boundary = day_boundary;
+        // The span may have started before its day does under the new boundary. Splitting it there
+        // would reach back into time that is already counted, so start a new one instead.
+        let closed = self.open.take()?;
+        self.open = logical_date(closed.end_at, &self.tz, day_boundary).map(|date| Span {
+            logical_date: date,
+            start_at: closed.end_at,
+            ..closed.clone()
+        });
+        Some(closed).filter(has_length)
+    }
+
+    /// Looks the span still growing up again in `rules`, like [`Span::reclassify`].
+    pub fn reclassify_open(&mut self, rules: &Classifier) {
+        if let Some(open) = &mut self.open {
+            open.reclassify(rules);
+        }
     }
 
     /// Adds a sample and its verdict, and returns the spans this closed, oldest first. A sample
@@ -133,6 +181,11 @@ impl<Tz: TimeZone> SpanBuilder<Tz> {
         let start = logical_day_start(next, &self.tz, self.day_boundary)?;
         Some((next, start))
     }
+}
+
+/// The longest time between two samples that still counts as uninterrupted.
+fn max_gap(sample_interval_seconds: u32) -> i64 {
+    2 * i64::from(sample_interval_seconds)
 }
 
 /// Closes `span` where it ends and starts a new one there that looks like `look`.

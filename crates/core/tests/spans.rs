@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, NaiveDate, TimeZone};
 use lifescheduler_core::activity::{AWAY, Activity, ActivityState, Sample, WORK};
+use lifescheduler_core::classify::UNCATEGORIZED;
+use lifescheduler_core::config::{Config, DEFAULT_CONFIG_TOML};
 use lifescheduler_core::spans::{DEVICE_OFF, Span, SpanBuilder};
 use lifescheduler_core::time::ClockTime;
 
@@ -557,4 +559,124 @@ fn nothing_is_open_before_the_first_sample_after_an_earlier_run() {
     let b = builder().continuing_from(at(26, 18, 0));
     assert_eq!(b.open(), None);
     assert_eq!(b.finish(), None);
+}
+
+/// The default config with one more rule: Notion belongs to Projects.
+fn config_with_notion() -> Config {
+    let rule = "\n[[rule]]\nname = \"Notion\"\ncategory = \"Projects\"\nexe = [\"Notion.exe\"]\n";
+    Config::from_toml_str(&format!("{DEFAULT_CONFIG_TOML}{rule}")).expect("a valid config")
+}
+
+fn notion(category: &'static str, rule: Option<&'static str>) -> Scene {
+    let mut scene = active("Notion.exe", "Notes", category);
+    scene.activity.rule = rule;
+    scene
+}
+
+fn clock(text: &str) -> ClockTime {
+    ClockTime::parse(text).expect("a valid HH:MM")
+}
+
+/// One minute in the window of `scene`.
+fn span_of(scene: Scene) -> Span {
+    let mut spans = builder();
+    feed(&mut spans, at(17, 20, 0), at(17, 20, 1), scene);
+    spans.finish().expect("a span of one minute")
+}
+
+#[test]
+fn an_uncategorized_span_takes_the_category_and_rule_that_now_match() {
+    let before = span_of(notion(UNCATEGORIZED, None));
+    let mut span = before.clone();
+    assert!(span.reclassify(config_with_notion().classifier()));
+    let expected = Span {
+        category: "Projects".to_string(),
+        rule: Some("Notion".to_string()),
+        ..before
+    };
+    assert_eq!(span, expected);
+}
+
+#[test]
+fn an_uncategorized_span_that_still_matches_nothing_is_unchanged() {
+    let before = span_of(notion(UNCATEGORIZED, None));
+    let mut span = before.clone();
+    assert!(!span.reclassify(Config::built_in().classifier()));
+    assert_eq!(span, before);
+}
+
+#[test]
+fn a_span_with_a_category_is_never_reclassified() {
+    let rules = config_with_notion();
+    for scene in [
+        notion("Games", Some("old rule")),
+        away(notion(UNCATEGORIZED, None), at(17, 20, 0)),
+    ] {
+        let before = span_of(scene);
+        let mut span = before.clone();
+        assert!(!span.reclassify(rules.classifier()));
+        assert_eq!(span, before);
+    }
+}
+
+#[test]
+fn a_reclassified_open_span_keeps_growing_under_the_new_rule() {
+    let t0 = at(17, 20, 0);
+    let mut spans = builder();
+    feed(&mut spans, t0, t0 + 10, notion(UNCATEGORIZED, None));
+    spans.reclassify_open(config_with_notion().classifier());
+    let closed = feed(
+        &mut spans,
+        t0 + 12,
+        t0 + 20,
+        notion("Projects", Some("Notion")),
+    );
+    assert_eq!(closed, []);
+    let span = spans.finish().expect("an open span");
+    assert_eq!(range(&span), (t0, t0 + 20));
+    assert_eq!(span.category, "Projects");
+}
+
+#[test]
+fn a_new_interval_changes_which_gaps_are_device_off() {
+    let t0 = at(17, 20, 0);
+    let mut spans = builder();
+    feed(&mut spans, t0, t0 + 10, coding());
+    assert_eq!(spans.reconfigure(10, clock("04:00")), None);
+    assert_eq!(push(&mut spans, t0 + 30, coding()), []);
+    assert_eq!(spans.reconfigure(2, clock("04:00")), None);
+    let closed = push(&mut spans, t0 + 50, coding());
+    assert_eq!(
+        closed
+            .iter()
+            .map(|s| (range(s), s.state))
+            .collect::<Vec<_>>(),
+        [
+            ((t0, t0 + 30), ActivityState::Active),
+            ((t0 + 30, t0 + 50), ActivityState::DeviceOff),
+        ]
+    );
+}
+
+#[test]
+fn moving_the_day_boundary_neither_loses_nor_doubles_time() {
+    // The day has already begun under one of the two boundaries, but not under the other.
+    for (minute_of_change, new, before, after) in [
+        (at(18, 3, 30), "03:00", december(17), december(18)),
+        (at(18, 4, 30), "05:00", december(18), december(17)),
+    ] {
+        let from = minute_of_change - 5 * MINUTE;
+        let to = minute_of_change + 5 * MINUTE;
+        let mut spans = builder();
+        let mut all = feed(&mut spans, from, minute_of_change, coding());
+        all.extend(spans.reconfigure(2, clock(new)));
+        all.extend(feed(&mut spans, minute_of_change + INTERVAL, to, coding()));
+        all.extend(spans.finish());
+        assert_covers(&all, from, to);
+        assert_eq!(
+            all.iter().map(|s| s.logical_date).collect::<Vec<_>>(),
+            [before, after],
+            "boundary moved to {new}"
+        );
+    }
 }

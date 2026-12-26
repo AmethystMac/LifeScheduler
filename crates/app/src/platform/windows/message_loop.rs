@@ -42,8 +42,9 @@ impl LoopHandle {
     }
 }
 
-/// Pumps messages for every window on this thread until a quit is requested.
-pub fn run() {
+/// Pumps messages for every window on this thread until a quit is requested. Calls
+/// `after_message` after each one, on this thread.
+pub fn run(mut after_message: impl FnMut()) {
     let mut msg = MSG::default();
     loop {
         // SAFETY: `msg` is a valid, writable MSG; `None` reads messages for any window on this
@@ -57,6 +58,7 @@ pub fn run() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        after_message();
     }
 }
 
@@ -65,6 +67,8 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+
+    use ::windows::Win32::UI::WindowsAndMessaging::WM_NULL;
 
     use super::*;
 
@@ -76,7 +80,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         thread::spawn(move || {
             LoopHandle::current().quit().unwrap();
-            run();
+            run(|| {});
             done_tx.send(()).unwrap();
         });
         done_rx
@@ -90,7 +94,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         thread::spawn(move || {
             handle_tx.send(LoopHandle::current()).unwrap();
-            run();
+            run(|| {});
             done_tx.send(()).unwrap();
         });
         let handle = handle_rx
@@ -100,5 +104,26 @@ mod tests {
         done_rx
             .recv_timeout(LIMIT)
             .expect("the loop should have stopped");
+    }
+
+    #[test]
+    fn the_callback_runs_after_a_message_and_can_end_the_loop() {
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let main_loop = LoopHandle::current();
+            // SAFETY: posts an empty message to this thread; no pointers involved.
+            unsafe { PostThreadMessageW(main_loop.thread_id, WM_NULL, WPARAM(0), LPARAM(0)) }
+                .unwrap();
+            let mut calls = 0;
+            run(|| {
+                calls += 1;
+                main_loop.quit().unwrap();
+            });
+            done_tx.send(calls).unwrap();
+        });
+        let calls = done_rx
+            .recv_timeout(LIMIT)
+            .expect("the callback should have ended the loop");
+        assert_eq!(calls, 1);
     }
 }

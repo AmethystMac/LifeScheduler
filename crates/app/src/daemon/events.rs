@@ -2,6 +2,7 @@
 
 use std::sync::mpsc::Sender;
 
+use lifescheduler_core::config::Config;
 use lifescheduler_storage::SystemEvent;
 
 /// A message to the engine thread. Times are UTC Unix seconds and say when it happened: after a
@@ -12,6 +13,8 @@ pub enum Event {
         at: i64,
         event: SystemEvent,
     },
+    /// Use this config from now on.
+    ReloadConfig(Box<Config>),
     /// Save everything and end the thread.
     Stop {
         at: i64,

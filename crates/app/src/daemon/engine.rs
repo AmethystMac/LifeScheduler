@@ -6,12 +6,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use chrono::TimeZone;
+use chrono::{NaiveDate, TimeZone};
 use lifescheduler_core::activity::{self, Context};
 use lifescheduler_core::config::Config;
 use lifescheduler_core::spans::{Span, SpanBuilder};
-use lifescheduler_core::time::local_clock_time;
-use lifescheduler_storage::{Db, SystemEvent};
+use lifescheduler_core::time::{local_clock_time, logical_date};
+use lifescheduler_storage::{Db, StorageError, SystemEvent};
 use tracing::{error, info, warn};
 
 use super::events::Event;
@@ -45,8 +45,7 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
             .last_span_end()
             .context("looking up the last stored span")?;
 
-        // Zero would mean reading without a pause.
-        let interval_seconds = config.settings.sample_interval_seconds.max(1);
+        let interval_seconds = interval_seconds(&config);
         let mut spans =
             SpanBuilder::new(tz.clone(), interval_seconds, config.settings.day_boundary);
         match last_end {
@@ -139,6 +138,60 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
         }
     }
 
+    /// Switches to `config` and looks today's Uncategorized time up again in its rules.
+    pub fn reload(&mut self, config: Config, now: i64) {
+        let interval_seconds = interval_seconds(&config);
+        if interval_seconds != self.interval_seconds {
+            // With a shorter interval, the time since the last reading could look like Device off.
+            self.track(now);
+        }
+        // What is stored so far was dated with the old boundary.
+        let today = logical_date(now, &self.tz, self.config.settings.day_boundary);
+
+        let settings = &config.settings;
+        self.unsaved.extend(
+            self.spans
+                .reconfigure(interval_seconds, settings.day_boundary),
+        );
+        self.interval_seconds = interval_seconds;
+        self.config = config;
+
+        if let Some(today) = today {
+            match self.reclassify(today, now) {
+                Ok(spans) => info!(
+                    spans,
+                    "config reloaded, Uncategorized spans of today updated"
+                ),
+                Err(e) => error!("config reloaded, but today's spans could not be updated: {e}"),
+            }
+        }
+        if let Err(e) = self.db.record_event(now, SystemEvent::ConfigReload) {
+            error!("could not record the config reload: {e}");
+        }
+    }
+
+    /// Looks the Uncategorized time of `today` up again in the rules. Returns how many stored
+    /// spans changed.
+    fn reclassify(&mut self, today: NaiveDate, now: i64) -> Result<usize, StorageError> {
+        // First what is still in memory: saving it later would undo the change in the database.
+        let rules = self.config.classifier();
+        for span in &mut self.unsaved {
+            if span.logical_date == today {
+                span.reclassify(rules);
+            }
+        }
+        if self.spans.open().is_some_and(|s| s.logical_date == today) {
+            self.spans.reclassify_open(rules);
+        }
+        self.save(now);
+
+        let rules = self.config.classifier();
+        let mut changed = self.db.spans_on(today)?;
+        changed.retain_mut(|span| span.reclassify(rules));
+        self.db.save_spans(&changed)?;
+        Ok(changed.len())
+    }
+
     /// Saves the span still growing and records the stop.
     pub fn stop(&mut self, now: i64) {
         self.save(now);
@@ -149,12 +202,16 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
 
     /// Takes readings and handles events until told to stop. `now` reads the clock.
     fn run(mut self, events: &Receiver<Event>, now: impl Fn() -> i64) {
-        let interval = self.interval();
         let mut next_tick = Instant::now();
         let done = loop {
             let wait = next_tick.saturating_duration_since(Instant::now());
             match events.recv_timeout(wait) {
                 Ok(Event::System { at, event }) => self.on_system_event(at, event),
+                Ok(Event::ReloadConfig(config)) => {
+                    self.reload(*config, now());
+                    // Don't sit out the rest of a longer interval.
+                    next_tick = next_tick.min(Instant::now() + self.interval());
+                }
                 Ok(Event::Stop { at, done }) => {
                     self.stop(at);
                     break Some(done);
@@ -162,7 +219,7 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
                 Err(RecvTimeoutError::Timeout) => {
                     self.tick(now());
                     // After a sleep or a slow save, carry on from now instead of catching up.
-                    next_tick = (next_tick + interval).max(Instant::now());
+                    next_tick = (next_tick + self.interval()).max(Instant::now());
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.stop(now());
@@ -179,6 +236,11 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
     }
 }
 
+/// Time between two readings. Zero would mean reading without a pause, so it counts as one.
+fn interval_seconds(config: &Config) -> u32 {
+    config.settings.sample_interval_seconds.max(1)
+}
+
 /// Talks to the engine thread. The thread also stops once every handle is gone.
 #[derive(Debug, Clone)]
 pub struct EngineHandle {
@@ -190,6 +252,17 @@ impl EngineHandle {
     pub fn system_event(&self, at: i64, event: SystemEvent) {
         if self.events.send(Event::System { at, event }).is_err() {
             error!("the engine is not running, so {event:?} is not recorded");
+        }
+    }
+
+    /// Makes the engine use `config` from now on.
+    pub fn reload_config(&self, config: Config) {
+        if self
+            .events
+            .send(Event::ReloadConfig(Box::new(config)))
+            .is_err()
+        {
+            error!("the engine is not running, so the config is not reloaded");
         }
     }
 
@@ -231,7 +304,10 @@ mod tests {
 
     use chrono::{FixedOffset, NaiveDate};
     use lifescheduler_core::activity::{AWAY, ActivityState};
+    use lifescheduler_core::classify::UNCATEGORIZED;
+    use lifescheduler_core::config::DEFAULT_CONFIG_TOML;
     use lifescheduler_core::spans::DEVICE_OFF;
+    use lifescheduler_core::time::ClockTime;
 
     use super::*;
     use crate::platform::fake::FakeProbe;
@@ -543,6 +619,190 @@ mod tests {
 
         // Shutting down after Quit asks a second time; that must neither hang nor fail.
         handle.stop(t0 + 3);
+        drop(db);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn notion() -> FakeProbe {
+        FakeProbe::using("Notion.exe", "Notes")
+    }
+
+    /// The default config with one more rule: Notion belongs to Projects.
+    fn config_with_notion() -> Config {
+        let rule =
+            "\n[[rule]]\nname = \"Notion\"\ncategory = \"Projects\"\nexe = [\"Notion.exe\"]\n";
+        Config::from_toml_str(&format!("{DEFAULT_CONFIG_TOML}{rule}")).unwrap()
+    }
+
+    #[test]
+    fn a_reload_changes_only_todays_uncategorized_time() {
+        let t0 = eight_pm();
+        let yesterday = today().pred_opt().unwrap();
+        let span = |date, start_at, exe: &str, category: &str| Span {
+            logical_date: date,
+            start_at,
+            end_at: start_at + MINUTE,
+            state: ActivityState::Active,
+            category: category.to_owned(),
+            exe: Some(exe.to_owned()),
+            title: Some("Notes".to_owned()),
+            rule: None,
+        };
+        let before = [
+            span(yesterday, t0 - 24 * HOUR, "Notion.exe", UNCATEGORIZED),
+            span(today(), t0 - 3 * HOUR, "Notion.exe", UNCATEGORIZED),
+            span(today(), t0 - 2 * HOUR, "Notion.exe", "Games"),
+            span(today(), t0 - HOUR, "other.exe", UNCATEGORIZED),
+        ];
+        let mut db = Db::open_in_memory().unwrap();
+        db.save_spans(&before).unwrap();
+        let mut engine = engine_with(db, t0);
+
+        engine.reload(config_with_notion(), t0);
+
+        assert_eq!(engine.db.spans_on(yesterday).unwrap(), before[..1]);
+        let moved = Span {
+            category: PROJECTS.to_owned(),
+            rule: Some("Notion".to_owned()),
+            ..before[1].clone()
+        };
+        assert_eq!(
+            saved(&engine),
+            [moved, before[2].clone(), before[3].clone()]
+        );
+    }
+
+    #[test]
+    fn the_window_in_use_moves_to_the_new_category_and_stays_there() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.probe = notion();
+        run_ticks(&mut engine, t0, t0 + 62);
+        assert_eq!(saved_since(&engine, t0), [row(0, 60, UNCATEGORIZED)]);
+        engine.reload(config_with_notion(), t0 + 61);
+        assert_eq!(saved_since(&engine, t0), [row(0, 60, PROJECTS)]);
+        run_ticks(&mut engine, t0 + 62, t0 + 72);
+        engine.probe = leetcode();
+        engine.tick(t0 + 72);
+        assert_eq!(saved_since(&engine, t0), [row(0, 72, PROJECTS)]);
+    }
+
+    #[test]
+    fn spans_that_could_not_be_saved_are_reclassified_too() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        let read_only = |engine: &TestEngine, on: &str| {
+            let sql = format!("PRAGMA query_only = {on}");
+            engine.db.connection().execute_batch(&sql).unwrap();
+        };
+        read_only(&engine, "ON");
+        engine.probe = notion();
+        run_ticks(&mut engine, t0, t0 + 10);
+        engine.probe = leetcode();
+        run_ticks(&mut engine, t0 + 10, t0 + 20);
+        engine.reload(config_with_notion(), t0 + 20);
+        read_only(&engine, "OFF");
+        engine.stop(t0 + 20);
+        assert_eq!(
+            saved_since(&engine, t0),
+            [row(0, 10, PROJECTS), row(10, 18, "LeetCode")]
+        );
+    }
+
+    #[test]
+    fn a_reload_just_after_the_day_boundary_leaves_yesterday_alone() {
+        // 04:00 on the 27th.
+        let boundary = eight_pm() + 8 * HOUR;
+        let mut engine = engine(boundary - 20);
+        engine.probe = notion();
+        run_ticks(&mut engine, boundary - 20, boundary);
+        engine.reload(config_with_notion(), boundary + 1);
+        run_ticks(&mut engine, boundary + 2, boundary + 12);
+        engine.stop(boundary + 10);
+        assert_eq!(
+            engine.db.category_totals(today()).unwrap()[0].category,
+            UNCATEGORIZED
+        );
+        let tomorrow = today().succ_opt().unwrap();
+        let after = engine.db.spans_on(tomorrow).unwrap();
+        assert_eq!(after.last().unwrap().category, PROJECTS);
+    }
+
+    #[test]
+    fn a_shorter_interval_does_not_turn_the_last_seconds_into_device_off() {
+        let t0 = eight_pm();
+        let mut config = Config::built_in();
+        config.settings.sample_interval_seconds = 10;
+        let db = Db::open_in_memory().unwrap();
+        let mut engine = Engine::start(db, config, coding(), tz(), t0).unwrap();
+        engine.tick(t0);
+        engine.tick(t0 + 10);
+        engine.reload(Config::built_in(), t0 + 18);
+        assert_eq!(engine.interval(), Duration::from_secs(2));
+        engine.tick(t0 + 20);
+        engine.stop(t0 + 20);
+        assert_eq!(saved_since(&engine, t0), [row(0, 20, PROJECTS)]);
+    }
+
+    #[test]
+    fn a_new_day_boundary_applies_from_the_reload_on() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        run_ticks(&mut engine, t0, t0 + 12);
+        let mut config = Config::built_in();
+        // At 20:00 that day has not begun yet, so it is still the day before.
+        config.settings.day_boundary = ClockTime::parse("21:00").unwrap();
+        engine.reload(config, t0 + 11);
+        run_ticks(&mut engine, t0 + 12, t0 + 22);
+        engine.stop(t0 + 20);
+        assert_eq!(saved_since(&engine, t0), [row(0, 10, PROJECTS)]);
+        let after = engine.db.spans_on(today().pred_opt().unwrap()).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!((after[0].start_at - t0, after[0].end_at - t0), (10, 20));
+    }
+
+    #[test]
+    fn a_reload_is_recorded() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.reload(Config::built_in(), t0 + 5);
+        assert_eq!(
+            engine.db.events_since(t0 + 1).unwrap(),
+            [(t0 + 5, SystemEvent::ConfigReload)]
+        );
+    }
+
+    #[test]
+    fn the_thread_switches_to_a_reloaded_config() {
+        let path = temp_db("reload");
+        let t0 = eight_pm();
+        // Without the reload, the second reading would only come after a minute.
+        let mut slow = Config::built_in();
+        slow.settings.sample_interval_seconds = 60;
+        let engine = Engine::start(Db::open(&path).unwrap(), slow, notion(), tz(), t0).unwrap();
+        let clock = AtomicI64::new(t0);
+        let (tick_tx, ticks) = mpsc::channel();
+        let handle = spawn(engine, move || {
+            let now = clock.fetch_add(1, Ordering::Relaxed);
+            let _ = tick_tx.send(now);
+            now
+        })
+        .unwrap();
+        let next_reading = || ticks.recv_timeout(Duration::from_secs(10));
+        next_reading().expect("a reading at the start");
+        let mut fast = config_with_notion();
+        fast.settings.sample_interval_seconds = 1;
+        handle.reload_config(fast);
+        // The reload reads the clock once itself.
+        for _ in 0..3 {
+            next_reading().expect("readings should follow every second after the reload");
+        }
+        handle.stop(t0 + 10);
+
+        let db = Db::open(&path).unwrap();
+        let spans = db.spans_on(today()).unwrap();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].category, PROJECTS);
         drop(db);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
