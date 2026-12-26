@@ -5,7 +5,8 @@ maps that time to categories with rules you write in a TOML file, and plans your
 you start it. It never touches the network.
 
 > Status: early. The app tracks your activity in the background and saves it to the database.
-> Planning, notifications and the windows that show your day are not built yet.
+> Notifications so far only report a broken config. Planning and the windows that show your day are
+> not built yet.
 
 ## Requirements
 
@@ -38,7 +39,11 @@ On first run the app creates `%APPDATA%\LifeScheduler\` with:
 |---|---|
 | `config.toml` | Categories, rules, targets and day templates. Edit it by hand. |
 | `data.db` | SQLite database (WAL mode) with your tracked time, including window titles. |
+| `icon.png` | The icon shown on notifications, written again on every start. |
 | `logs\lifescheduler.YYYY-MM-DD.log` | Daily log files; the last 14 are kept. |
+
+It also registers its name and icon for notifications under
+`HKEY_CURRENT_USER\Software\Classes\AppUserModelId\LifeScheduler`.
 
 Only one copy runs at a time; starting a second one exits immediately.
 
@@ -46,7 +51,7 @@ The tray icon's menu:
 
 | Item | What it does |
 |---|---|
-| *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using: hover over the icon to see the first problem; the log lists them all. |
+| *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using and a notification shows the first problem; click it to open the file. The icon's tooltip shows the problem too, and the log lists them all. |
 | *Open config file* | Opens `config.toml` in Notepad. |
 | *Quit* | Saves and stops tracking. |
 

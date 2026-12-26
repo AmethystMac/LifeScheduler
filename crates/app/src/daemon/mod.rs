@@ -16,13 +16,15 @@ use tracing::{error, info, warn};
 
 use self::engine::{Engine, EngineHandle};
 use self::tray::{MenuChoice, Tray};
-use crate::config_file::{self, ConfigFileError};
+use crate::config_file::{self, ConfigFileError, LoadedConfig};
 use crate::logging;
 use crate::paths::AppPaths;
 use crate::platform::windows::activity_probe::WindowsProbe;
 use crate::platform::windows::message_loop::{self, LoopHandle};
+use crate::platform::windows::notify::{self, WindowsNotifier};
 use crate::platform::windows::session::{SessionEvent, SessionWatcher};
 use crate::platform::windows::single_instance::{DAEMON_MUTEX_NAME, SingleInstance};
+use crate::platform::{ClickAction, Notification, Notifier};
 
 /// Runs the daemon until *Quit* is chosen. Returns at once if another copy is already running.
 pub fn run() -> anyhow::Result<()> {
@@ -46,11 +48,8 @@ pub fn run() -> anyhow::Result<()> {
 /// Bootstraps config and database, then shows the tray and tracks until *Quit*.
 fn start(paths: &AppPaths) -> anyhow::Result<()> {
     write_config_if_missing(&paths.config_file);
-    let loaded = config_file::load(&paths.config_file);
-    match &loaded.error {
-        None => info!(path = %paths.config_file.display(), "config loaded"),
-        Some(problem) => error!("using the built-in config because {problem}"),
-    }
+    let notifier = create_notifier(paths);
+    let loaded = load_config(&paths.config_file, &notifier);
     let db = Db::open(&paths.db_file)
         .with_context(|| format!("opening the database {}", paths.db_file.display()))?;
     info!(path = %paths.db_file.display(), schema = SCHEMA_VERSION, "database ready");
@@ -67,7 +66,7 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
         while let Some(choice) = tray.next_choice() {
             info!(?choice, "chosen from the tray");
             match choice {
-                MenuChoice::ReloadConfig => reload(&paths.config_file, &engine, &tray),
+                MenuChoice::ReloadConfig => reload(&paths.config_file, &engine, &tray, &notifier),
                 MenuChoice::OpenConfigFile => open_config_file(&paths.config_file),
                 MenuChoice::Quit => {
                     if let Err(e) = main_loop.quit() {
@@ -124,21 +123,70 @@ fn write_config_if_missing(path: &Path) {
 }
 
 /// Handles *Reload config*: the tooltip shows what is wrong until a reload works.
-fn reload(path: &Path, engine: &EngineHandle, tray: &Tray) {
-    let result = reload_config(path, |config| engine.reload_config(config));
-    if let Err(problem) = &result {
-        error!("keeping the current config because {problem}");
-    }
+fn reload(path: &Path, engine: &EngineHandle, tray: &Tray, notifier: &impl Notifier) {
+    let result = reload_config(path, notifier, |config| engine.reload_config(config));
     let problem = result.as_ref().err().map(|e| e.summary.as_str());
     if let Err(e) = tray.set_tooltip(&tray::tooltip(problem)) {
         warn!("{e:#}");
     }
 }
 
+/// Reads the config for the start of the app and tells the user if it can't be used.
+fn load_config(path: &Path, notifier: &impl Notifier) -> LoadedConfig {
+    let loaded = config_file::load(path);
+    match &loaded.error {
+        None => info!(path = %path.display(), "config loaded"),
+        Some(problem) => {
+            error!("using the built-in config because {problem}");
+            notify_config_problem(notifier, "Using the built-in config", problem);
+        }
+    }
+    loaded
+}
+
 /// Reads the config again and hands it to `apply`. If it can't be used, `apply` isn't called, so
-/// the config in use stays.
-fn reload_config(path: &Path, apply: impl FnOnce(Config)) -> Result<(), ConfigFileError> {
-    config_file::read(path).map(apply)
+/// the config in use stays, and the user is told why.
+fn reload_config(
+    path: &Path,
+    notifier: &impl Notifier,
+    apply: impl FnOnce(Config),
+) -> Result<(), ConfigFileError> {
+    let result = config_file::read(path).map(apply);
+    if let Err(problem) = &result {
+        error!("keeping the current config because {problem}");
+        notify_config_problem(notifier, "Config not reloaded", problem);
+    }
+    result
+}
+
+/// Shows the first problem with the config; a click opens the file.
+fn notify_config_problem(notifier: &impl Notifier, title: &str, problem: &ConfigFileError) {
+    let notification = Notification {
+        title: title.to_owned(),
+        body: problem.summary.clone(),
+        on_click: ClickAction::OpenConfigFile,
+    };
+    if let Err(e) = notifier.show(&notification) {
+        warn!("could not show a notification: {e:#}");
+    }
+}
+
+/// Sets up notifications. If Windows can't be told the app's name or icon, tracking matters more,
+/// so that is only logged.
+fn create_notifier(paths: &AppPaths) -> WindowsNotifier {
+    if let Err(e) = std::fs::write(&paths.icon_file, icon::ICON_PNG) {
+        warn!(path = %paths.icon_file.display(), "could not write the notification icon: {e}");
+    }
+    if let Err(e) = notify::register(&paths.icon_file) {
+        warn!("could not register the app for notifications: {e}");
+    }
+    let config_file = paths.config_file.clone();
+    WindowsNotifier::new(move |action| {
+        info!(?action, "notification clicked");
+        match action {
+            ClickAction::OpenConfigFile => open_config_file(&config_file),
+        }
+    })
 }
 
 /// Handles *Open config file*. Uses Notepad because Windows often has no app set for `.toml`.
@@ -151,32 +199,121 @@ fn open_config_file(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use lifescheduler_core::config::DEFAULT_CONFIG_TOML;
 
     use super::*;
+    use crate::platform::fake::FakeNotifier;
 
-    #[test]
-    fn a_reload_applies_a_valid_config_and_drops_a_broken_one() {
-        let dir = std::env::temp_dir().join(format!("lifescheduler-reload-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        let bedtime = |text: &str| {
-            std::fs::write(&path, text).unwrap();
+    /// A config file in a folder of its own, removed again afterwards.
+    struct TestConfig {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TestConfig {
+        fn new(test: &str) -> Self {
+            let name = format!("lifescheduler-daemon-{test}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("config.toml");
+            Self { dir, path }
+        }
+
+        /// Writes the default config with this bedtime.
+        fn set_bedtime(&self, bedtime: &str) {
+            let new = format!("\"{bedtime}\" #");
+            let text = DEFAULT_CONFIG_TOML.replacen("\"23:30\" #", &new, 1);
+            assert_ne!(text, DEFAULT_CONFIG_TOML);
+            std::fs::write(&self.path, text).unwrap();
+        }
+
+        /// Reloads and returns the bedtime that was applied, if any, and the result.
+        fn reload(&self, notifier: &FakeNotifier) -> (Option<String>, Result<(), String>) {
             let mut applied = None;
-            let result = reload_config(&path, |config| {
+            let result = reload_config(&self.path, notifier, |config| {
                 applied = Some(config.settings.bedtime.to_string());
             });
             (applied, result.map_err(|e| e.summary))
+        }
+    }
+
+    impl Drop for TestConfig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_valid_config_is_applied_on_reload_without_a_notification() {
+        let config = TestConfig::new("reload-valid");
+        config.set_bedtime("23:45");
+        let notifier = FakeNotifier::default();
+        assert_eq!(config.reload(&notifier), (Some("23:45".to_owned()), Ok(())));
+        assert_eq!(*notifier.shown.borrow(), []);
+    }
+
+    #[test]
+    fn a_failed_reload_applies_nothing_and_shows_one_notification_with_the_problem() {
+        let config = TestConfig::new("reload-broken");
+        config.set_bedtime("99:99");
+        let notifier = FakeNotifier::default();
+        let (applied, result) = config.reload(&notifier);
+        let problem = result.unwrap_err();
+        assert_eq!(applied, None);
+        assert!(problem.starts_with("line "), "{problem}");
+        assert_eq!(
+            *notifier.shown.borrow(),
+            [Notification {
+                title: "Config not reloaded".to_owned(),
+                body: problem,
+                on_click: ClickAction::OpenConfigFile,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_reload_still_works_when_notifications_fail() {
+        let config = TestConfig::new("reload-notifier-broken");
+        let notifier = FakeNotifier {
+            broken: true,
+            ..FakeNotifier::default()
         };
-
-        let edited = DEFAULT_CONFIG_TOML.replacen("\"23:30\" #", "\"23:45\" #", 1);
-        assert_eq!(bedtime(&edited), (Some("23:45".to_owned()), Ok(())));
-
-        let broken = DEFAULT_CONFIG_TOML.replacen("\"23:30\" #", "\"99:99\" #", 1);
-        let (applied, result) = bedtime(&broken);
+        config.set_bedtime("99:99");
+        let (applied, result) = config.reload(&notifier);
         assert_eq!(applied, None);
         assert!(result.unwrap_err().starts_with("line "));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(notifier.shown.borrow().len(), 1);
+        config.set_bedtime("23:45");
+        assert_eq!(config.reload(&notifier).0.as_deref(), Some("23:45"));
+    }
+
+    #[test]
+    fn starting_with_a_broken_config_shows_one_notification() {
+        let config = TestConfig::new("start-broken");
+        config.set_bedtime("99:99");
+        let notifier = FakeNotifier::default();
+        let loaded = load_config(&config.path, &notifier);
+        assert_eq!(loaded.config.settings.bedtime.to_string(), "23:30");
+        assert_eq!(
+            *notifier.shown.borrow(),
+            [Notification {
+                title: "Using the built-in config".to_owned(),
+                body: loaded.error.unwrap().summary,
+                on_click: ClickAction::OpenConfigFile,
+            }]
+        );
+    }
+
+    #[test]
+    fn starting_with_a_valid_config_shows_nothing() {
+        let config = TestConfig::new("start-valid");
+        config.set_bedtime("23:45");
+        let notifier = FakeNotifier::default();
+        let loaded = load_config(&config.path, &notifier);
+        assert_eq!(loaded.config.settings.bedtime.to_string(), "23:45");
+        assert_eq!(*notifier.shown.borrow(), []);
     }
 }

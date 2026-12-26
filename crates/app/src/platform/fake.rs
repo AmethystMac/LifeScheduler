@@ -1,10 +1,11 @@
 //! Scripted stand-ins for the operating system, for tests.
 
+use std::cell::RefCell;
 use std::time::Duration;
 
 use lifescheduler_core::activity::Sample;
 
-use super::ActivityProbe;
+use super::{ActivityProbe, Notification, Notifier};
 
 /// Reports whatever the test last told it to.
 #[derive(Debug)]
@@ -42,5 +43,21 @@ impl ActivityProbe for FakeProbe {
             video_playing: false,
             locked: false,
         })
+    }
+}
+
+/// Remembers every notification it was asked to show.
+#[derive(Debug, Default)]
+pub struct FakeNotifier {
+    pub shown: RefCell<Vec<Notification>>,
+    /// Makes every attempt fail, after remembering it.
+    pub broken: bool,
+}
+
+impl Notifier for FakeNotifier {
+    fn show(&self, notification: &Notification) -> anyhow::Result<()> {
+        self.shown.borrow_mut().push(notification.clone());
+        anyhow::ensure!(!self.broken, "the fake notifier is broken");
+        Ok(())
     }
 }

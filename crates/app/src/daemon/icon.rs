@@ -3,6 +3,9 @@
 /// Fill colour of the icon (opaque RGB).
 pub const ICON_COLOR: [u8; 3] = [0x4E, 0x79, 0xA7];
 
+/// The same circle as a PNG file, for places where Windows wants a file.
+pub const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+
 /// RGBA pixels of a filled circle on a transparent square, `size` × `size`.
 pub fn circle_rgba(size: u32) -> Vec<u8> {
     let centre = size as f32 / 2.0;
@@ -34,6 +37,13 @@ mod tests {
     #[test]
     fn buffer_has_four_bytes_per_pixel() {
         assert_eq!(circle_rgba(32).len(), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn the_icon_file_is_a_square_png() {
+        assert!(ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let (width, height) = (&ICON_PNG[16..20], &ICON_PNG[20..24]);
+        assert_eq!(width, height);
     }
 
     #[test]

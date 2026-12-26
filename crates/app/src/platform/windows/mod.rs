@@ -6,5 +6,6 @@ pub mod foreground;
 pub mod idle;
 pub mod media;
 pub mod message_loop;
+pub mod notify;
 pub mod session;
 pub mod single_instance;

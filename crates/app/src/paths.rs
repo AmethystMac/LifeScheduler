@@ -6,13 +6,15 @@ use anyhow::Context;
 
 const APP_FOLDER: &str = "LifeScheduler";
 
-/// Locations of the config file, database and logs.
+/// Locations of the config file, database, logs and icon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     pub root: PathBuf,
     pub config_file: PathBuf,
     pub db_file: PathBuf,
     pub log_dir: PathBuf,
+    /// The icon Windows shows on notifications; it only takes one from a file.
+    pub icon_file: PathBuf,
 }
 
 impl AppPaths {
@@ -29,6 +31,7 @@ impl AppPaths {
             config_file: root.join("config.toml"),
             db_file: root.join("data.db"),
             log_dir: root.join("logs"),
+            icon_file: root.join("icon.png"),
             root,
         }
     }
@@ -52,6 +55,7 @@ mod tests {
         assert_eq!(paths.config_file, root.join("config.toml"));
         assert_eq!(paths.db_file, root.join("data.db"));
         assert_eq!(paths.log_dir, root.join("logs"));
+        assert_eq!(paths.icon_file, root.join("icon.png"));
     }
 
     #[test]
