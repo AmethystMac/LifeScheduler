@@ -8,7 +8,10 @@ use rusqlite::Connection;
 use crate::StorageError;
 
 /// Migrations in order. Never edit a released one; add a new file instead.
-const MIGRATIONS: &[&str] = &[include_str!("sql/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("sql/0001_init.sql"),
+    include_str!("sql/0002_span_start_unique.sql"),
+];
 
 /// The schema version this build creates and understands.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

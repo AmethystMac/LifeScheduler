@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod migrations;
+mod spans;
 
 use std::path::Path;
 use std::time::Duration;
@@ -9,6 +10,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 pub use migrations::SCHEMA_VERSION;
+pub use spans::{AppTotal, CategoryTotal, TitleTotal};
 
 /// How long a write waits for the other process (daemon or UI) to release the database.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,6 +26,8 @@ pub enum StorageError {
     SchemaTooNew { found: u32, supported: u32 },
     #[error("could not switch the database to WAL mode (journal_mode is {0})")]
     WalUnavailable(String),
+    #[error("the database has an unreadable {column}: {value:?}")]
+    UnreadableValue { column: &'static str, value: String },
 }
 
 /// An open, migrated database connection.

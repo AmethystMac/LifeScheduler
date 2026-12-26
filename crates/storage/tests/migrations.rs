@@ -15,6 +15,9 @@ const TABLES: [&str; 8] = [
     "work_mode_session",
 ];
 
+const INSERT_SPAN: &str = "INSERT INTO span (logical_date, start_at, end_at, state, category) \
+     VALUES ('2026-12-17', 100, 200, 'away', 'Away')";
+
 fn table_names(db: &Db) -> Vec<String> {
     let mut stmt = db
         .connection()
@@ -41,7 +44,7 @@ fn temp_dir(test: &str) -> PathBuf {
 fn migration_creates_every_table_and_sets_the_version() {
     let db = Db::open_in_memory().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 1);
+    assert_eq!(db.schema_version().unwrap(), 2);
 }
 
 #[test]
@@ -55,12 +58,41 @@ fn migrating_twice_changes_nothing() {
         .unwrap();
     db.migrate().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 1);
+    assert_eq!(db.schema_version().unwrap(), 2);
     let rows: i64 = db
         .connection()
         .query_row("SELECT COUNT(*) FROM system_event", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+#[test]
+fn version_1_database_is_upgraded_and_keeps_its_rows() {
+    let dir = temp_dir("upgrade");
+    let path = dir.join("data.db");
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(include_str!("../src/sql/0001_init.sql"))
+            .unwrap();
+        raw.pragma_update(None, "user_version", 1).unwrap();
+        raw.execute(INSERT_SPAN, []).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 2);
+    let rows: i64 = db
+        .connection()
+        .query_row("SELECT COUNT(*) FROM span", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_spans_cannot_start_at_the_same_time() {
+    let db = Db::open_in_memory().unwrap();
+    db.connection().execute(INSERT_SPAN, []).unwrap();
+    assert!(db.connection().execute(INSERT_SPAN, []).is_err());
 }
 
 #[test]
@@ -93,7 +125,7 @@ fn file_database_uses_wal_and_survives_reopening() {
         assert_eq!(mode.to_lowercase(), "wal");
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 1);
+    assert_eq!(db.schema_version().unwrap(), 2);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

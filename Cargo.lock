@@ -651,6 +651,8 @@ dependencies = [
 name = "lifescheduler-storage"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "lifescheduler-core",
  "rusqlite",
  "thiserror",
 ]
