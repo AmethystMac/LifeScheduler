@@ -6,6 +6,7 @@ pub mod activity;
 pub mod classify;
 pub mod config;
 pub mod day;
+pub mod spans;
 pub mod time;
 
 /// The LifeScheduler version, taken from the workspace `Cargo.toml`.

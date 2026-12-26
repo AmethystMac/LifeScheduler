@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+use chrono::{
+    DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone,
+};
 use serde::{Deserialize, Deserializer, de};
 
 const MINUTES_PER_DAY: u16 = 24 * 60;
@@ -61,4 +64,49 @@ impl<'de> Deserialize<'de> for ClockTime {
             ))
         })
     }
+}
+
+/// The logical date of a moment: its local date, where times before `boundary` (e.g. 04:00)
+/// still belong to the day before. `None` for a timestamp outside chrono's range.
+pub fn logical_date<Tz: TimeZone>(at: i64, tz: &Tz, boundary: ClockTime) -> Option<NaiveDate> {
+    let utc = DateTime::from_timestamp(at, 0)?.naive_utc();
+    let guess = utc
+        .checked_add_offset(tz.offset_from_utc_datetime(&utc).fix())?
+        .checked_sub_signed(boundary_offset(boundary))?
+        .date();
+    // A clock change around the boundary can put the wall clock on the wrong side of it, so the
+    // start of the day has the last word.
+    let has_started =
+        |date: &NaiveDate| logical_day_start(*date, tz, boundary).is_some_and(|start| start <= at);
+    guess
+        .succ_opt()
+        .filter(has_started)
+        .or_else(|| Some(guess).filter(has_started))
+        .or_else(|| guess.pred_opt())
+}
+
+/// When the logical day `date` begins, in UTC Unix seconds: `boundary` local time on that date.
+/// If a clock change repeats that local time, the first one counts; if it skips it, the day
+/// begins when the old clock would have shown it.
+pub fn logical_day_start<Tz: TimeZone>(
+    date: NaiveDate,
+    tz: &Tz,
+    boundary: ClockTime,
+) -> Option<i64> {
+    let local = date
+        .and_time(NaiveTime::MIN)
+        .checked_add_signed(boundary_offset(boundary))?;
+    if let Some(offset) = tz.offset_from_local_datetime(&local).earliest() {
+        return to_utc(local, offset.fix());
+    }
+    let day_before = local.checked_sub_signed(TimeDelta::days(1))?;
+    to_utc(local, tz.offset_from_utc_datetime(&day_before).fix())
+}
+
+fn to_utc(local: NaiveDateTime, offset: FixedOffset) -> Option<i64> {
+    Some(local.checked_sub_offset(offset)?.and_utc().timestamp())
+}
+
+fn boundary_offset(boundary: ClockTime) -> TimeDelta {
+    TimeDelta::minutes(i64::from(boundary.minutes()))
 }

@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
