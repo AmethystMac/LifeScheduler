@@ -170,20 +170,15 @@ allowance = "Games"
 from = "22:00"
 slot = { prefer = "Projects" }
 
-# Weekend: a normal plan with more task time and free time for chores and going out.
+# Weekend: tasks all day between the meals, then games.
 [[template.weekend]]
 until = "12:30"
 slot = {}
 
 [[template.weekend]]
 from = "13:30"
-until = "17:00"
-slot = {}
-
-[[template.weekend]]
-from = "17:00"
 until = "20:00"
-free = true
+slot = {}
 
 [[template.weekend]]
 from = "21:00"
