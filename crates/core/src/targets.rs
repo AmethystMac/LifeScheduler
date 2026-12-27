@@ -7,11 +7,12 @@ use chrono::{Datelike, Days, NaiveDate};
 
 use crate::config::{Config, Weekday};
 use crate::day::{DayType, suggest_day_type};
+use crate::planner::template::{SectionKind, day_skeleton};
 use crate::time::ClockTime;
 
 const DAYS_PER_WEEK: u32 = 7;
 
-/// When a day is expected to start, for templates that begin with "from the start of the day".
+/// When a day is expected to start.
 /// Not the real start: a late start should not make the day's targets smaller.
 const WORKDAY_EVENING_START: &str = "18:30";
 const FREE_DAY_START: &str = "09:00";
@@ -35,39 +36,25 @@ pub fn week_start(date: NaiveDate, starts_on: Weekday) -> NaiveDate {
         .unwrap_or(date)
 }
 
-/// How many minutes a usual day of this type has for tasks: the slots of its template, without
-/// the fixed blocks (meals) that overlap them. On a workday only the evening counts.
+/// How many minutes a usual day of this type has for tasks: its slots, and its tasks for any
+/// time of the day. On a workday only the evening counts.
 pub fn capacity_minutes(config: &Config, day_type: DayType) -> u32 {
-    let (template, usual_start) = match day_type {
-        DayType::Workday => (&config.templates.evening, WORKDAY_EVENING_START),
-        DayType::Weekend => (&config.templates.weekend, FREE_DAY_START),
-        DayType::DayOff => (&config.templates.day_off, FREE_DAY_START),
+    let usual_start = match day_type {
+        DayType::Workday => WORKDAY_EVENING_START,
+        DayType::Weekend | DayType::DayOff => FREE_DAY_START,
     };
     let usual_start = ClockTime::parse(usual_start).expect("the constants are valid HH:MM");
-    let into_day = |time: ClockTime| time.minutes_into_day(config.settings.day_boundary);
-    let is_fixed = |minute: u16| {
-        config
-            .fixed
-            .values()
-            .any(|block| (into_day(block.start)..into_day(block.end)).contains(&minute))
-    };
+    let day = day_skeleton(config, day_type, usual_start, true);
 
-    template
+    let into_day = |time: ClockTime| time.minutes_into_day(config.settings.day_boundary);
+    let slots: u32 = day
+        .sections
         .iter()
-        .map(|entry| entry.get_ref())
-        .filter(|entry| entry.slot.is_some())
-        .flat_map(|slot| {
-            let from = slot.from.as_ref().map_or(usual_start, |t| *t.get_ref());
-            let until = slot
-                .until
-                .as_ref()
-                .map_or(config.settings.bedtime, |t| *t.get_ref());
-            into_day(from)..into_day(until)
-        })
-        // Minute by minute, so that fixed blocks that overlap each other count once.
-        .filter(|&minute| !is_fixed(minute))
-        .map(|_| 1)
-        .sum()
+        .filter(|section| matches!(section.kind, SectionKind::Slot(_)))
+        .map(|section| u32::from(into_day(section.until) - into_day(section.from)))
+        .sum();
+    let anytime: u32 = day.anytime.iter().map(|task| task.minutes).sum();
+    slots + anytime
 }
 
 /// What each planned category needs on `date`, highest priority first.

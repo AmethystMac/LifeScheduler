@@ -86,16 +86,14 @@ fn capacity_is_the_slot_time_of_the_template() {
     assert_eq!(capacity_minutes(&config, DayType::Workday), 180);
     // 09:00–12:30, 13:30–20:00 and 23:00–23:30.
     assert_eq!(capacity_minutes(&config, DayType::Weekend), 630);
+    // No slots, but a task that can be done at any time.
     assert_eq!(capacity_minutes(&config, DayType::DayOff), 60);
 }
 
 #[test]
-fn only_a_day_off_has_free_time_by_default() {
-    let templates = Config::built_in().templates;
-    assert!(templates.day_off.iter().any(|e| e.get_ref().free));
-    for template in [&templates.evening, &templates.wfh, &templates.weekend] {
-        assert!(template.iter().all(|e| !e.get_ref().free));
-    }
+fn a_task_for_any_time_of_the_day_counts_in_full() {
+    let config = default_with("\nminutes = 60", "\nminutes = 90");
+    assert_eq!(capacity_minutes(&config, DayType::DayOff), 90);
 }
 
 #[test]
@@ -105,7 +103,6 @@ fn fixed_blocks_inside_a_slot_are_not_task_time() {
         r#"lunch  = { start = "12:30", end = "14:00" }"#,
     );
     // Half an hour of the slot from 13:30 is lunch now.
-    assert_eq!(capacity_minutes(&config, DayType::DayOff), 30);
     assert_eq!(capacity_minutes(&config, DayType::Weekend), 600);
 }
 
@@ -116,7 +113,8 @@ fn overlapping_fixed_blocks_are_left_out_only_once() {
         "lunch = { start = \"12:30\", end = \"14:00\" }\n\
          walk = { start = \"13:45\", end = \"14:15\" }",
     );
-    assert_eq!(capacity_minutes(&config, DayType::DayOff), 15);
+    // The slot from 13:30 begins at 14:15 now.
+    assert_eq!(capacity_minutes(&config, DayType::Weekend), 585);
 }
 
 #[test]

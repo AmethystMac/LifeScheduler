@@ -39,22 +39,22 @@ color = "#59A14F"
 [[category]]
 name = "Games"
 kind = "allowance"
-daily_minutes = { wfh = 60, evening = 60, weekend = 120, day_off = 120 }
+daily_minutes = { workday = 60, weekend = 120 }
 color = "#E15759"
 
 [priority]
 default = ["Projects", "English"]
 
-[[template.evening]]
+[[template.workday]]
 until = "19:00"
 slot = { prefer_group = "Languages" }
 
-[[template.evening]]
+[[template.workday]]
 from = "21:00"
 until = "22:00"
 allowance = "Games"
 
-[[template.evening]]
+[[template.workday]]
 from = "22:00"
 slot = { prefer = "Projects" }
 
@@ -116,8 +116,7 @@ fn default_config_parses_and_validates() {
         .find(|c| c.name.as_ref() == "German")
         .unwrap();
     assert!(!german.enabled, "German is disabled by default");
-    assert!(!config.templates.evening.is_empty());
-    assert!(!config.templates.wfh.is_empty());
+    assert!(!config.templates.workday.is_empty());
     assert!(!config.templates.weekend.is_empty());
     assert!(!config.templates.day_off.is_empty());
 }
@@ -252,6 +251,119 @@ fn template_entry_needs_exactly_one_kind() {
     let (line, message) = single_problem(&text);
     assert_eq!(line, Some(line_of(&text, r#"from = "21:00""#)));
     assert!(message.contains("exactly one"), "{message}");
+}
+
+// --- Tasks for any time of the day ---
+
+/// BASE with a day off that has one entry with these lines.
+fn with_day_off_entry(lines: &str) -> String {
+    let entry = format!("[[template.day_off]]\n{lines}\n\n[[rule]]");
+    replace_once(BASE, "[[rule]]", &entry)
+}
+
+#[test]
+fn a_slot_can_have_a_length_instead_of_a_time() {
+    Config::from_toml_str(&with_day_off_entry("minutes = 60\nslot = {}")).unwrap();
+}
+
+#[test]
+fn a_task_for_any_time_can_stand_between_entries_with_times() {
+    let text = with_day_off_entry(
+        "from = \"14:00\"\nuntil = \"15:00\"\nslot = {}\n\n\
+         [[template.day_off]]\nminutes = 60\nslot = {}\n\n\
+         [[template.day_off]]\nfrom = \"15:00\"\nfree = true",
+    );
+    Config::from_toml_str(&text).unwrap();
+}
+
+#[test]
+fn a_length_and_a_time_do_not_go_together() {
+    for time in [r#"from = "14:00""#, r#"until = "15:00""#] {
+        let text = with_day_off_entry(&format!("{time}\nminutes = 45\nslot = {{}}"));
+        let (line, message) = single_problem(&text);
+        assert_eq!(line, Some(line_of(&text, "minutes = 45")));
+        assert!(message.contains("`from`"), "{message}");
+    }
+}
+
+#[test]
+fn only_a_slot_can_have_a_length() {
+    let text = with_day_off_entry("minutes = 45\nfree = true");
+    let (line, message) = single_problem(&text);
+    assert_eq!(line, Some(line_of(&text, "minutes = 45")));
+    assert!(message.contains("`slot`"), "{message}");
+}
+
+#[test]
+fn a_task_of_no_length_or_longer_than_a_day_is_rejected() {
+    for minutes in ["minutes = 0", "minutes = 1441"] {
+        let text = with_day_off_entry(&format!("{minutes}\nslot = {{}}"));
+        let (line, _) = single_problem(&text);
+        assert_eq!(line, Some(line_of(&text, minutes)));
+    }
+}
+
+// --- Files from before home and office days were one day type ---
+
+/// BASE as it was written then: two templates, and four amounts for an allowance.
+fn old_file() -> String {
+    let text = replace_once(
+        BASE,
+        "{ workday = 60, weekend = 120 }",
+        "{ wfh = 60, evening = 45, weekend = 120, day_off = 90 }",
+    )
+    .replace("[[template.workday]]", "[[template.evening]]");
+    let wfh = "[[template.wfh]]\nfrom = \"11:00\"\nuntil = \"18:00\"\nwork = true\n\n[[rule]]";
+    replace_once(&text, "[[rule]]", wfh)
+}
+
+#[test]
+fn the_old_work_from_home_template_is_the_one_of_a_workday() {
+    let config = Config::from_toml_str(&old_file()).unwrap();
+    assert_eq!(config.templates.workday.len(), 1);
+    assert!(config.templates.workday[0].get_ref().work);
+    let games = config
+        .categories
+        .iter()
+        .find(|c| c.name.as_ref() == "Games");
+    let minutes = games.and_then(|c| c.daily_minutes.as_ref()).unwrap();
+    assert_eq!(
+        (minutes.workday, minutes.weekend, minutes.day_off),
+        (60, 120, 90)
+    );
+}
+
+#[test]
+fn an_old_evening_template_counts_if_it_is_the_only_one() {
+    let text = BASE.replace("[[template.workday]]", "[[template.evening]]");
+    let config = Config::from_toml_str(&text).unwrap();
+    assert_eq!(config.templates.workday.len(), 3);
+}
+
+#[test]
+fn a_problem_in_an_old_template_reports_its_line() {
+    let text = replace_once(&old_file(), "work = true", "slot = { prefer = \"Nope\" }");
+    let (line, _) = single_problem(&text);
+    assert_eq!(line, Some(line_of(&text, "Nope")));
+}
+
+#[test]
+fn an_old_and_a_new_workday_template_are_too_many() {
+    let both = "[[template.wfh]]\nfree = true\n\n[[rule]]";
+    let (line, message) = single_problem(&replace_once(BASE, "[[rule]]", both));
+    assert!(line.is_some());
+    assert!(message.contains("workday"), "{message}");
+}
+
+#[test]
+fn an_allowance_without_an_amount_for_a_day_off_has_none() {
+    let config = Config::from_toml_str(BASE).unwrap();
+    let games = config
+        .categories
+        .iter()
+        .find(|c| c.name.as_ref() == "Games");
+    let minutes = games.and_then(|c| c.daily_minutes.as_ref()).unwrap();
+    assert_eq!(minutes.day_off, 0);
 }
 
 #[test]

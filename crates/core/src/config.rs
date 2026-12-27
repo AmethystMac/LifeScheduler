@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use toml::Spanned;
 
 use crate::classify::Classifier;
@@ -14,6 +15,8 @@ use crate::time::ClockTime;
 
 /// The config written on first run and used whenever the user's file is invalid.
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../../../config/default-config.toml");
+
+const MINUTES_PER_DAY: u32 = 24 * 60;
 
 /// Category names the app assigns itself; config categories can't reuse them.
 pub const BUILT_IN_CATEGORIES: [&str; 4] = ["Work", "Away", "Uncategorized", "Device off"];
@@ -124,9 +127,14 @@ pub enum CategoryKind {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowanceMinutes {
-    pub wfh: u32,
-    pub evening: u32,
+    /// Called `wfh` in older config files.
+    #[serde(alias = "wfh")]
+    pub workday: u32,
+    /// Only in older config files. Its time is part of a workday now.
+    #[serde(default, rename = "evening")]
+    _evening: Option<IgnoredAny>,
     pub weekend: u32,
+    #[serde(default)]
     pub day_off: u32,
 }
 
@@ -141,10 +149,13 @@ pub struct Priority {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Templates {
+    /// Called `wfh` in older config files.
+    #[serde(default, alias = "wfh")]
+    pub workday: Vec<Spanned<TemplateEntry>>,
+    /// Only in older config files: a workday without the hours before the end of work. It counts
+    /// if there is no other template for a workday.
     #[serde(default)]
-    pub wfh: Vec<Spanned<TemplateEntry>>,
-    #[serde(default)]
-    pub evening: Vec<Spanned<TemplateEntry>>,
+    evening: Vec<Spanned<TemplateEntry>>,
     #[serde(default)]
     pub weekend: Vec<Spanned<TemplateEntry>>,
     #[serde(default)]
@@ -152,10 +163,9 @@ pub struct Templates {
 }
 
 impl Templates {
-    fn by_day_type(&self) -> [(&'static str, &[Spanned<TemplateEntry>]); 4] {
+    fn by_day_type(&self) -> [(&'static str, &[Spanned<TemplateEntry>]); 3] {
         [
-            ("wfh", &self.wfh),
-            ("evening", &self.evening),
+            ("workday", &self.workday),
             ("weekend", &self.weekend),
             ("day_off", &self.day_off),
         ]
@@ -164,11 +174,14 @@ impl Templates {
 
 /// A time range in a template. A missing `from` means "from the start of the day"; a missing
 /// `until` means "until bedtime". Exactly one of `slot`, `allowance`, `free` or `work` is set.
+///
+/// With `minutes` it is not a time range but a slot of that length for any time of the day.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateEntry {
     pub from: Option<Spanned<ClockTime>>,
     pub until: Option<Spanned<ClockTime>>,
+    pub minutes: Option<Spanned<u32>>,
     pub slot: Option<Slot>,
     pub allowance: Option<Spanned<String>>,
     #[serde(default)]
@@ -239,6 +252,10 @@ impl Config {
                 message: e.message().trim().to_string(),
             }],
         })?;
+        let evening = std::mem::take(&mut config.templates.evening);
+        if config.templates.workday.is_empty() {
+            config.templates.workday = evening;
+        }
         let mut problems = Validator {
             text,
             problems: Vec::new(),
@@ -341,6 +358,10 @@ impl Validator<'_> {
             for entry in entries {
                 let at = entry_offset(entry);
                 self.check_entry_refs(&names, &groups, entry.get_ref(), day_type, at);
+                if let Some(minutes) = &entry.get_ref().minutes {
+                    self.check_anytime(entry.get_ref(), minutes, day_type);
+                    continue;
+                }
 
                 let start = entry
                     .get_ref()
@@ -438,6 +459,23 @@ impl Validator<'_> {
         if let Some(allowance) = &entry.allowance {
             self.check_known(names, allowance, "template allowance");
         }
+    }
+
+    /// Checks an entry that has a length instead of a time.
+    fn check_anytime(&mut self, entry: &TemplateEntry, minutes: &Spanned<u32>, day_type: &str) {
+        let problem = if entry.from.is_some() || entry.until.is_some() {
+            "has `minutes`, so it can't have `from` or `until`"
+        } else if entry.slot.is_none() {
+            "has `minutes`, which only works with `slot`"
+        } else if !(1..=MINUTES_PER_DAY).contains(minutes.get_ref()) {
+            "needs `minutes` from 1 to 1440"
+        } else {
+            return;
+        };
+        self.report(
+            minutes.span().start,
+            format!("{day_type} template entry {problem}"),
+        );
     }
 
     fn check_known(&mut self, names: &HashSet<&str>, name: &Spanned<String>, place: &str) {

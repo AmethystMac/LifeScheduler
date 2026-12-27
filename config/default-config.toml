@@ -41,7 +41,7 @@ still_working_reminder_minutes = 60 # "Still working?" while Work Mode is on; 0 
 # ---------------------------------------------------------------------------------------------
 # Categories
 #   kind = "productive" -> has a weekly target and gets planned
-#   kind = "allowance"  -> a daily amount per day type (wfh / evening / weekend / day_off)
+#   kind = "allowance"  -> a daily amount per day type (workday / weekend / day_off)
 #   kind = "passive"    -> tracked only, never planned
 # Work, Away, Uncategorized and Device off are built in and can't be defined here.
 # ---------------------------------------------------------------------------------------------
@@ -95,7 +95,7 @@ enabled = false              # set to true to plan it
 [[category]]
 name = "Games"
 kind = "allowance"
-daily_minutes = { wfh = 60, evening = 60, weekend = 120, day_off = 120 }
+daily_minutes = { workday = 60, weekend = 120 }
 color = "#E15759"
 
 [[category]]
@@ -112,61 +112,48 @@ default = ["Projects", "LeetCode", "Job prep", "English", "Japanese", "Hindi", "
 # ---------------------------------------------------------------------------------------------
 # Day templates: the shape of the ideal day for each day type.
 #   from / until : time range ("from" missing = when the day starts, "until" missing = bedtime)
+#   minutes = 60 : instead of a time range, a task you can do at any time of the day
 #   slot = {}                         -> filled by priority
 #   slot = { prefer = "LeetCode" }    -> goes to that category if it still needs time today
 #   slot = { prefer_group = "..." }   -> shared between that group's categories
 #   allowance = "Games"               -> the allowance for this day type
-#   free = true                       -> not planned (still tracked)
-#   work = true                       -> working hours
+#   free = true                       -> not planned (still tracked), like any time not listed here
+#   work = true                       -> working hours; open for tasks once the workday has ended
 # Lunch and dinner come from [fixed] above and are not listed here.
 # ---------------------------------------------------------------------------------------------
 
-# Evening: weekday after work in the office.
-[[template.evening]]
-until = "19:00"
-slot = { prefer_group = "Languages" }
-
-[[template.evening]]
-from = "19:00"
-until = "20:00"
-slot = { prefer = "LeetCode" }
-
-[[template.evening]]
-from = "21:00"
-until = "22:00"
-allowance = "Games"
-
-[[template.evening]]
-from = "22:00"
-slot = { prefer = "Projects" }
-
-# Work from home: tasks before work if the day starts early, then the evening shape.
+# Workday, at home or in the office: free until work, then the evening.
 # 18:00 is the expected end of work; the real end is when you confirm it.
-[[template.wfh]]
+[[template.workday]]
 until = "11:00"
-slot = {}
+free = true
 
-[[template.wfh]]
+[[template.workday]]
 from = "11:00"
 until = "18:00"
 work = true
 
-[[template.wfh]]
+[[template.workday]]
 from = "18:00"
+until = "18:30"
+slot = {}
+
+[[template.workday]]
+from = "18:30"
 until = "19:00"
 slot = { prefer_group = "Languages" }
 
-[[template.wfh]]
+[[template.workday]]
 from = "19:00"
 until = "20:00"
 slot = { prefer = "LeetCode" }
 
-[[template.wfh]]
+[[template.workday]]
 from = "21:00"
 until = "22:00"
 allowance = "Games"
 
-[[template.wfh]]
+[[template.workday]]
 from = "22:00"
 slot = { prefer = "Projects" }
 
@@ -189,29 +176,10 @@ allowance = "Games"
 from = "23:00"
 slot = { prefer_group = "Languages" }
 
-# Day off: a light plan, one hour of the top-priority task and the rest free.
+# Day off: all day free, with one hour of the top-priority task whenever you like.
 [[template.day_off]]
-until = "12:30"
-free = true
-
-[[template.day_off]]
-from = "13:30"
-until = "14:30"
+minutes = 60
 slot = {}
-
-[[template.day_off]]
-from = "14:30"
-until = "20:00"
-free = true
-
-[[template.day_off]]
-from = "21:00"
-until = "23:00"
-allowance = "Games"
-
-[[template.day_off]]
-from = "23:00"
-free = true
 
 # ---------------------------------------------------------------------------------------------
 # Rules: which window belongs to which category. Tried top to bottom; the first match wins.

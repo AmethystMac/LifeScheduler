@@ -6,6 +6,7 @@ pub mod activity;
 pub mod classify;
 pub mod config;
 pub mod day;
+pub mod planner;
 pub mod spans;
 pub mod targets;
 pub mod time;
