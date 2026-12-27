@@ -1,5 +1,6 @@
 //! The always-on tray process.
 
+mod commands;
 mod engine;
 mod events;
 mod tray;

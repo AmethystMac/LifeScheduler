@@ -1,6 +1,7 @@
 //! SQLite storage for LifeScheduler.
 #![forbid(unsafe_code)]
 
+mod commands;
 mod days;
 mod events;
 mod migrations;
@@ -11,6 +12,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 
+pub use commands::{Command, CommandError, PendingCommand, send_command};
 pub use days::StoredDay;
 pub use events::SystemEvent;
 pub use migrations::SCHEMA_VERSION;
@@ -37,6 +39,8 @@ pub enum StorageError {
     WalUnavailable(String),
     #[error("the database has an unreadable {column}: {value:?}")]
     UnreadableValue { column: &'static str, value: String },
+    #[error("command {0} is not waiting to be carried out")]
+    CommandNotPending(i64),
 }
 
 /// An open, migrated database connection.

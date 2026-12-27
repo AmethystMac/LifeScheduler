@@ -1,7 +1,8 @@
-//! Reads the days the user has started.
+//! Reads and saves the days the user has started.
 
 use chrono::NaiveDate;
 use lifescheduler_core::day::DayType;
+use rusqlite::{Connection, params};
 
 use crate::{Db, StorageError};
 
@@ -36,7 +37,41 @@ impl Db {
     }
 }
 
-fn day_type_from_text(text: String) -> Result<DayType, StorageError> {
+/// Saves `day` under this logical date, replacing what was stored for it.
+pub(crate) fn save_day(
+    conn: &Connection,
+    date: NaiveDate,
+    day: &StoredDay,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO day (logical_date, day_type, focus_category, started_at, work_ended_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (logical_date) DO UPDATE SET
+             day_type = excluded.day_type,
+             focus_category = excluded.focus_category,
+             started_at = excluded.started_at,
+             work_ended_at = excluded.work_ended_at",
+        params![
+            date.to_string(),
+            day_type_to_text(day.day_type),
+            day.focus_category,
+            day.started_at,
+            day.work_ended_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn day_type_to_text(day_type: DayType) -> &'static str {
+    match day_type {
+        DayType::Wfh => "wfh",
+        DayType::Evening => "evening",
+        DayType::Weekend => "weekend",
+        DayType::DayOff => "day_off",
+    }
+}
+
+pub(crate) fn day_type_from_text(text: String) -> Result<DayType, StorageError> {
     match text.as_str() {
         "wfh" => Ok(DayType::Wfh),
         "evening" => Ok(DayType::Evening),

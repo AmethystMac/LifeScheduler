@@ -11,14 +11,17 @@ use lifescheduler_core::activity::{self, Context};
 use lifescheduler_core::config::Config;
 use lifescheduler_core::spans::{Span, SpanBuilder};
 use lifescheduler_core::time::{local_clock_time, logical_date};
-use lifescheduler_storage::{Db, StorageError, SystemEvent};
+use lifescheduler_storage::{Db, PendingCommand, StorageError, StoredDay, SystemEvent};
 use tracing::{error, info, warn};
 
+use super::commands;
 use super::events::Event;
 use crate::platform::ActivityProbe;
 
 /// The longest a growing span stays unsaved, in seconds: what a crash can cost.
 const SAVE_EVERY_SECONDS: u64 = 60;
+/// How often to look for commands from the windows: how long a click may take to have an effect.
+const COMMANDS_EVERY: Duration = Duration::from_secs(1);
 /// How long quitting waits for the last save. Windows gives a closing app about 5 seconds.
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -34,6 +37,7 @@ pub struct Engine<P, Tz: TimeZone> {
     unsaved: Vec<Span>,
     last_save: i64,
     probe_failing: bool,
+    commands_failing: bool,
 }
 
 impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
@@ -64,6 +68,7 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
             unsaved: Vec::new(),
             last_save: now,
             probe_failing: false,
+            commands_failing: false,
         })
     }
 
@@ -192,6 +197,47 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
         Ok(changed.len())
     }
 
+    /// Carries out what the windows have asked for, oldest first. `now` reads the clock.
+    /// If the database can't be used, what is left stays pending for the next time.
+    fn run_commands(&mut self, now: impl Fn() -> i64) {
+        let result = self.try_run_commands(now);
+        if let Err(e) = &result
+            && !self.commands_failing
+        {
+            // Once per streak: this runs every second.
+            error!("could not carry out the pending commands, will try again: {e}");
+        }
+        self.commands_failing = result.is_err();
+    }
+
+    fn try_run_commands(&mut self, now: impl Fn() -> i64) -> Result<(), StorageError> {
+        for pending in self.db.pending_commands()? {
+            let id = pending.id;
+            match self.result_of(&pending) {
+                Ok((date, day)) => {
+                    self.db.complete_command(id, now(), date, &day)?;
+                    info!(id, command = ?pending.command, "command carried out");
+                }
+                Err(e) => {
+                    self.db.fail_command(id, now(), &format!("{e:#}"))?;
+                    warn!(id, command = ?pending.command, "command failed: {e:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The day that `pending` changes, and what it becomes. The day is the one it was when the
+    /// user asked: the command may have waited since before the day boundary.
+    fn result_of(&self, pending: &PendingCommand) -> anyhow::Result<(NaiveDate, StoredDay)> {
+        let command = pending.command.as_ref().map_err(Clone::clone)?;
+        let at = pending.created_at;
+        let date = logical_date(at, &self.tz, self.config.settings.day_boundary)
+            .context("the time of the command is out of range")?;
+        let stored = self.db.day_on(date).context("reading the day")?;
+        Ok((date, commands::apply(command, at, date, stored)?))
+    }
+
     /// Saves the span still growing and records the stop.
     pub fn stop(&mut self, now: i64) {
         self.save(now);
@@ -200,11 +246,14 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
         }
     }
 
-    /// Takes readings and handles events until told to stop. `now` reads the clock.
+    /// Takes readings, carries out commands and handles events until told to stop. `now` reads
+    /// the clock.
     fn run(mut self, events: &Receiver<Event>, now: impl Fn() -> i64) {
         let mut next_tick = Instant::now();
+        let mut next_commands = next_tick;
         let done = loop {
-            let wait = next_tick.saturating_duration_since(Instant::now());
+            let next = next_tick.min(next_commands);
+            let wait = next.saturating_duration_since(Instant::now());
             match events.recv_timeout(wait) {
                 Ok(Event::System { at, event }) => self.on_system_event(at, event),
                 Ok(Event::ReloadConfig(config)) => {
@@ -217,9 +266,15 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
                     break Some(done);
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    self.tick(now());
-                    // After a sleep or a slow save, carry on from now instead of catching up.
-                    next_tick = (next_tick + self.interval()).max(Instant::now());
+                    if next_tick <= Instant::now() {
+                        self.tick(now());
+                        // After a sleep or a slow save, carry on from now instead of catching up.
+                        next_tick = (next_tick + self.interval()).max(Instant::now());
+                    }
+                    if next_commands <= Instant::now() {
+                        self.run_commands(&now);
+                        next_commands = Instant::now() + COMMANDS_EVERY;
+                    }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.stop(now());
@@ -306,8 +361,10 @@ mod tests {
     use lifescheduler_core::activity::{AWAY, ActivityState};
     use lifescheduler_core::classify::UNCATEGORIZED;
     use lifescheduler_core::config::DEFAULT_CONFIG_TOML;
+    use lifescheduler_core::day::DayType;
     use lifescheduler_core::spans::DEVICE_OFF;
     use lifescheduler_core::time::ClockTime;
+    use lifescheduler_storage::{Command, send_command};
 
     use super::*;
     use crate::platform::fake::FakeProbe;
@@ -804,6 +861,202 @@ mod tests {
         assert_eq!(spans.len(), 1, "{spans:?}");
         assert_eq!(spans[0].category, PROJECTS);
         drop(db);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn start_day(day_type: DayType) -> Command {
+        Command::StartDay {
+            day_type,
+            focus_category: None,
+        }
+    }
+
+    fn day(day_type: DayType, started_at: i64, work_ended_at: Option<i64>) -> StoredDay {
+        StoredDay {
+            day_type,
+            focus_category: None,
+            started_at,
+            work_ended_at,
+        }
+    }
+
+    /// `(processed_at, error)` of every command, oldest first.
+    fn outcomes(engine: &TestEngine) -> Vec<(Option<i64>, Option<String>)> {
+        let mut stmt = engine
+            .db
+            .connection()
+            .prepare("SELECT processed_at, error FROM command ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn failed(at: i64, error: &str) -> (Option<i64>, Option<String>) {
+        (Some(at), Some(error.to_owned()))
+    }
+
+    #[test]
+    fn commands_count_from_when_the_user_asked_not_from_when_they_are_read() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.db.add_command(t0, &start_day(DayType::Wfh)).unwrap();
+        engine.run_commands(|| t0 + 1);
+        assert_eq!(
+            engine.db.day_on(today()).unwrap(),
+            Some(day(DayType::Wfh, t0, None))
+        );
+        engine
+            .db
+            .add_command(t0 + 60, &Command::EndWorkday)
+            .unwrap();
+        engine.run_commands(|| t0 + 61);
+        assert_eq!(
+            engine.db.day_on(today()).unwrap(),
+            Some(day(DayType::Wfh, t0, Some(t0 + 60)))
+        );
+        assert_eq!(
+            outcomes(&engine),
+            [(Some(t0 + 1), None), (Some(t0 + 61), None)]
+        );
+    }
+
+    #[test]
+    fn a_failing_command_keeps_its_error_and_does_not_block_the_next_one() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        let add = |engine: &mut TestEngine, at, command| {
+            engine.db.add_command(at, &command).unwrap();
+        };
+        add(&mut engine, t0, start_day(DayType::Wfh));
+        add(&mut engine, t0 + 1, start_day(DayType::Weekend));
+        add(&mut engine, t0 + 2, Command::Replan);
+        engine
+            .db
+            .connection()
+            .execute_batch(
+                "INSERT INTO command (created_at, kind, payload) VALUES (1, 'make_tea', '{}')",
+            )
+            .unwrap();
+        add(&mut engine, t0 + 3, Command::EndWorkday);
+
+        engine.run_commands(|| t0 + 5);
+
+        assert_eq!(
+            engine.db.day_on(today()).unwrap(),
+            Some(day(DayType::Wfh, t0, Some(t0 + 3)))
+        );
+        assert_eq!(
+            outcomes(&engine),
+            [
+                (Some(t0 + 5), None),
+                failed(t0 + 5, "the day has already been started"),
+                failed(t0 + 5, "planning is not available yet"),
+                failed(t0 + 5, "unknown command \"make_tea\""),
+                (Some(t0 + 5), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_is_carried_out_once_even_after_a_restart() {
+        let t0 = eight_pm();
+        let mut first = engine(t0);
+        first
+            .db
+            .add_command(t0, &start_day(DayType::Weekend))
+            .unwrap();
+        first.run_commands(|| t0 + 1);
+        first.run_commands(|| t0 + 2);
+        let mut second = engine_with(first.db, t0 + 3);
+        second.run_commands(|| t0 + 4);
+        assert_eq!(outcomes(&second), [(Some(t0 + 1), None)]);
+    }
+
+    #[test]
+    fn a_command_from_just_before_the_day_boundary_belongs_to_the_old_day() {
+        // 04:00 on the 27th.
+        let boundary = eight_pm() + 8 * HOUR;
+        let mut engine = engine(boundary - 20);
+        for at in [boundary - 1, boundary] {
+            engine
+                .db
+                .add_command(at, &start_day(DayType::Weekend))
+                .unwrap();
+        }
+        engine.run_commands(|| boundary + 1);
+        for (date, at) in [
+            (today(), boundary - 1),
+            (today().succ_opt().unwrap(), boundary),
+        ] {
+            assert_eq!(
+                engine.db.day_on(date).unwrap(),
+                Some(day(DayType::Weekend, at, None))
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_whose_result_cannot_be_saved_is_tried_again() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        for command in [
+            Command::Replan,
+            start_day(DayType::Wfh),
+            Command::EndWorkday,
+        ] {
+            engine.db.add_command(t0, &command).unwrap();
+        }
+        let read_only = |engine: &TestEngine, on: &str| {
+            let sql = format!("PRAGMA query_only = {on}");
+            engine.db.connection().execute_batch(&sql).unwrap();
+        };
+        read_only(&engine, "ON");
+        engine.run_commands(|| t0 + 1);
+        assert_eq!(
+            outcomes(&engine),
+            [(None, None), (None, None), (None, None)]
+        );
+        read_only(&engine, "OFF");
+        engine.run_commands(|| t0 + 2);
+        assert_eq!(
+            outcomes(&engine),
+            [
+                failed(t0 + 2, "planning is not available yet"),
+                (Some(t0 + 2), None),
+                (Some(t0 + 2), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_thread_carries_out_commands_between_two_readings() {
+        let path = temp_db("commands");
+        let t0 = eight_pm();
+        let mut slow = Config::built_in();
+        slow.settings.sample_interval_seconds = 60;
+        let engine = Engine::start(Db::open(&path).unwrap(), slow, coding(), tz(), t0).unwrap();
+        let handle = spawn(engine, move || t0 + 5).unwrap();
+        let window = Db::open_read_only(&path).unwrap();
+        // One after the other, so the second one can't be found by the first look.
+        for (at, command, expected) in [
+            (t0, start_day(DayType::Wfh), day(DayType::Wfh, t0, None)),
+            (
+                t0 + 1,
+                Command::EndWorkday,
+                day(DayType::Wfh, t0, Some(t0 + 1)),
+            ),
+        ] {
+            send_command(&path, at, &command).unwrap();
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while window.day_on(today()).unwrap().as_ref() != Some(&expected) {
+                assert!(Instant::now() < give_up, "{command:?} was not carried out");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        handle.stop(t0 + 10);
+        drop(window);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
