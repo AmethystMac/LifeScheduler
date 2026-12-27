@@ -102,7 +102,7 @@ kind = "passive"
 color = "#9C755F"
 
 # ---------------------------------------------------------------------------------------------
-# Priority: highest first. The focus picked when starting the day moves one to the top.
+# Priority: highest first. You can change the order for one day when you start it.
 # ---------------------------------------------------------------------------------------------
 [priority]
 default = ["Projects", "LeetCode", "Job prep", "English", "Japanese", "Hindi", "German"]

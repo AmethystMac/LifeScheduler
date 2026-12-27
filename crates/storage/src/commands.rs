@@ -20,8 +20,9 @@ const REPLAN: &str = "replan";
 pub enum Command {
     StartDay {
         day_type: DayType,
-        /// The category to put first today, if any.
-        focus_category: Option<String>,
+        /// The order of the categories for this day, first one first. `None` means the config's
+        /// order.
+        priority: Option<Vec<String>>,
     },
     /// The workday of a WFH day is over.
     EndWorkday,
@@ -38,6 +39,16 @@ pub enum CommandError {
     BadPayload { kind: &'static str, problem: String },
 }
 
+/// What has become of a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandOutcome {
+    /// The daemon hasn't got to it yet.
+    Pending,
+    Done,
+    /// Nothing was changed, for this reason.
+    Failed(String),
+}
+
 /// A command that has not been carried out yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingCommand {
@@ -48,9 +59,10 @@ pub struct PendingCommand {
     pub command: Result<Command, CommandError>,
 }
 
-/// Adds `command`, asked for at `at` (UTC Unix seconds), to the daemon's database file. The
-/// database is never created or migrated here. This is the only way for a window to write.
-pub fn send_command(path: &Path, at: i64, command: &Command) -> Result<(), StorageError> {
+/// Adds `command`, asked for at `at` (UTC Unix seconds), to the daemon's database file and returns
+/// its id. The database is never created or migrated here. This is the only way for a window to
+/// write.
+pub fn send_command(path: &Path, at: i64, command: &Command) -> Result<i64, StorageError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -59,8 +71,8 @@ pub fn send_command(path: &Path, at: i64, command: &Command) -> Result<(), Stora
 }
 
 impl Db {
-    /// Adds `command`, asked for at `at` (UTC Unix seconds).
-    pub fn add_command(&mut self, at: i64, command: &Command) -> Result<(), StorageError> {
+    /// Adds `command`, asked for at `at` (UTC Unix seconds), and returns its id.
+    pub fn add_command(&mut self, at: i64, command: &Command) -> Result<i64, StorageError> {
         insert(&self.conn, at, command)
     }
 
@@ -81,6 +93,20 @@ impl Db {
             });
         }
         Ok(commands)
+    }
+
+    /// What has become of the command `id`.
+    pub fn command_outcome(&self, id: i64) -> Result<CommandOutcome, StorageError> {
+        let (processed_at, error): (Option<i64>, Option<String>) = self.conn.query_row(
+            "SELECT processed_at, error FROM command WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(match (processed_at, error) {
+            (None, _) => CommandOutcome::Pending,
+            (Some(_), None) => CommandOutcome::Done,
+            (Some(_), Some(error)) => CommandOutcome::Failed(error),
+        })
     }
 
     /// Saves `day`, the result of the pending command `id`, and marks the command as done at `at`.
@@ -106,13 +132,13 @@ impl Db {
     }
 }
 
-fn insert(conn: &Connection, at: i64, command: &Command) -> Result<(), StorageError> {
+fn insert(conn: &Connection, at: i64, command: &Command) -> Result<i64, StorageError> {
     let (kind, payload) = command_to_text(command);
     conn.execute(
         "INSERT INTO command (created_at, kind, payload) VALUES (?1, ?2, ?3)",
         params![at, kind, payload],
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 fn mark_processed(
@@ -135,14 +161,11 @@ fn mark_processed(
 /// The kind and the JSON payload to store for `command`.
 fn command_to_text(command: &Command) -> (&'static str, String) {
     let (kind, payload) = match command {
-        Command::StartDay {
-            day_type,
-            focus_category,
-        } => (
+        Command::StartDay { day_type, priority } => (
             START_DAY,
             json!({
                 "day_type": day_type_to_text(*day_type),
-                "focus_category": focus_category,
+                "priority": priority,
             }),
         ),
         Command::EndWorkday => (END_WORKDAY, json!({})),
@@ -170,13 +193,11 @@ fn start_day_from_json(payload: &str) -> Result<Command, String> {
         .get("day_type")
         .and_then(Value::as_str)
         .ok_or("day_type is missing or not a text")?;
-    let focus_category = match payload.get("focus_category") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(name)) => Some(name.clone()),
-        Some(_) => return Err("focus_category is not a text".to_owned()),
-    };
+    // Missing counts as null, which leaves the order to the config.
+    let priority = payload.get("priority").cloned().unwrap_or_default();
     Ok(Command::StartDay {
         day_type: day_type_from_text(day_type.to_owned()).map_err(|e| e.to_string())?,
-        focus_category,
+        priority: serde_json::from_value(priority)
+            .map_err(|e| format!("priority is not a list of names: {e}"))?,
     })
 }

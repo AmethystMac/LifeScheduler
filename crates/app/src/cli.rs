@@ -21,19 +21,25 @@ pub enum Mode {
 pub enum Page {
     /// What happened today so far.
     Today,
+    /// Where the user starts the day.
+    StartDay,
 }
 
 impl Page {
+    /// Every page, in the order the window offers them.
+    pub const ALL: [Page; 2] = [Page::Today, Page::StartDay];
+
     /// The word for this page on the command line and in the file with the window's state.
     pub fn name(self) -> &'static str {
         match self {
             Page::Today => "today",
+            Page::StartDay => "start-day",
         }
     }
 
     /// The page called `name`, if there is one.
     pub fn from_name(name: &str) -> Option<Self> {
-        [Page::Today].into_iter().find(|page| page.name() == name)
+        Self::ALL.into_iter().find(|page| page.name() == name)
     }
 }
 
@@ -85,6 +91,10 @@ mod tests {
             parse(args(&["--ui", "today"])).unwrap(),
             Mode::Ui(Some(Page::Today))
         );
+        assert_eq!(
+            parse(args(&["--ui", "start-day"])).unwrap(),
+            Mode::Ui(Some(Page::StartDay))
+        );
     }
 
     #[test]
@@ -94,7 +104,7 @@ mod tests {
 
     #[test]
     fn the_arguments_for_a_page_start_that_page() {
-        for page in [None, Some(Page::Today)] {
+        for page in [None, Some(Page::Today), Some(Page::StartDay)] {
             assert_eq!(parse(args(&ui_args(page))).unwrap(), Mode::Ui(page));
         }
     }

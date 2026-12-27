@@ -5,8 +5,8 @@ maps that time to categories with rules you write in a TOML file, and plans your
 you start it. It never touches the network.
 
 > Status: early. The app tracks your activity in the background and saves it to the database.
-> A first, plain window shows today's time per category. Notifications so far only report a broken
-> config. Planning is not built yet.
+> You can start the day and choose what comes first, and a plain window shows today's time per
+> category. Planning is not built yet, so the chosen order is only saved for now.
 
 ## Requirements
 
@@ -27,6 +27,7 @@ cargo build --release            # target\release\lifescheduler.exe
 cargo run                        # start the tray app and track until you choose Quit
 cargo run -- --ui                # show the window without the tray app, as it was last time
 cargo run -- --ui today          # the same, on the Today page
+cargo run -- --ui start-day      # the same, on the Start day page
 cargo run -- --probe             # log what the activity probes see, every 2 s
 ```
 
@@ -56,11 +57,30 @@ is on a screen that is gone, it moves to the nearest one. The window is a proces
 memory is freed when you close it. Closing it leaves the tray app running, and quitting the tray app
 leaves the window open.
 
+## Starting the day
+
+When you log in, unlock the PC or wake it up and the day isn't started yet, a notification asks
+"Ready to start your day?". Click it, or choose *Start day…* in the tray menu, to open the Start day
+page:
+
+1. Pick the kind of day: working from home, evening, weekend or day off. The likely one is already
+   selected.
+2. If you like, change the order of your categories for today with the arrows. Otherwise the order in
+   `config.toml` counts.
+3. Click *Start day*.
+
+If you ignore the notification, tracking goes on as usual and you are asked again at the next unlock.
+A day runs from `day_boundary` (04:00) to the same time the next morning. On a day working from home,
+time without input counts as Work from `work_start` (11:00) on.
+
+## Tray menu
+
 Right-click the icon for the menu:
 
 | Item | What it does |
 |---|---|
 | *Open Today* | Opens the window on the Today page: the date, whether the day has been started and the time per category so far, updated every 2 seconds. |
+| *Start day…* | Opens the window on the Start day page. Only there until the day is started. |
 | *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using and a notification shows the first problem; click it to open the file. The icon's tooltip shows the problem too, and the log lists them all. |
 | *Open config file* | Opens `config.toml` in Notepad. |
 | *Quit* | Saves and stops tracking. |

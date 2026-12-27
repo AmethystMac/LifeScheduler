@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use chrono::NaiveDate;
 use lifescheduler_core::day::DayType;
 use lifescheduler_storage::{
-    Command, CommandError, Db, PendingCommand, SCHEMA_VERSION, StorageError, StoredDay,
-    send_command,
+    Command, CommandError, CommandOutcome, Db, PendingCommand, SCHEMA_VERSION, StorageError,
+    StoredDay, send_command,
 };
 
 /// A folder of its own for one test, removed again afterwards.
@@ -43,16 +43,20 @@ fn date() -> NaiveDate {
 fn weekend(started_at: i64) -> StoredDay {
     StoredDay {
         day_type: DayType::Weekend,
-        focus_category: None,
+        priority: None,
         started_at,
         work_ended_at: None,
     }
 }
 
-fn start(day_type: DayType, focus: Option<&str>) -> Command {
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|&name| name.to_owned()).collect()
+}
+
+fn start(day_type: DayType, priority: Option<&[&str]>) -> Command {
     Command::StartDay {
         day_type,
-        focus_category: focus.map(str::to_owned),
+        priority: priority.map(names),
     }
 }
 
@@ -91,8 +95,8 @@ fn a_new_database_has_no_pending_commands() {
 fn commands_are_read_back_as_they_were_sent_oldest_first() {
     let commands = [
         start(DayType::Wfh, None),
-        start(DayType::Evening, Some("LeetCode")),
-        start(DayType::Weekend, Some("Say \"hi\", 日本語")),
+        start(DayType::Evening, Some(&["LeetCode", "Projects"])),
+        start(DayType::Weekend, Some(&["Say \"hi\", 日本語"])),
         start(DayType::DayOff, None),
         Command::EndWorkday,
         Command::Replan,
@@ -113,7 +117,7 @@ fn commands_are_read_back_as_they_were_sent_oldest_first() {
 #[test]
 fn the_kind_and_payload_are_stored_as_text_and_json() {
     let mut db = db();
-    db.add_command(1, &start(DayType::DayOff, Some("Hindi")))
+    db.add_command(1, &start(DayType::DayOff, Some(&["Hindi", "English"])))
         .unwrap();
     db.add_command(2, &Command::EndWorkday).unwrap();
     db.add_command(3, &Command::Replan).unwrap();
@@ -129,7 +133,10 @@ fn the_kind_and_payload_are_stored_as_text_and_json() {
     let (kind, payload) = row(1);
     assert_eq!(kind, "start_day");
     assert!(payload.contains(r#""day_type":"day_off""#), "{payload}");
-    assert!(payload.contains(r#""focus_category":"Hindi""#), "{payload}");
+    assert!(
+        payload.contains(r#""priority":["Hindi","English"]"#),
+        "{payload}"
+    );
     assert_eq!(row(2), ("end_workday".to_owned(), "{}".to_owned()));
     assert_eq!(row(3), ("replan".to_owned(), "{}".to_owned()));
 }
@@ -157,7 +164,7 @@ fn completing_a_command_can_change_a_stored_day() {
     let ids: Vec<_> = pending(&db).iter().map(|p| p.id).collect();
     let started = StoredDay {
         day_type: DayType::Wfh,
-        focus_category: Some("LeetCode".to_owned()),
+        priority: Some(names(&["LeetCode", "Projects"])),
         started_at: 100,
         work_ended_at: None,
     };
@@ -226,19 +233,20 @@ fn an_unreadable_command_does_not_hide_the_others() {
         "{}",
         r#"{"day_type":"nonsense"}"#,
         r#"{"day_type":7}"#,
-        r#"{"day_type":"wfh","focus_category":7}"#,
+        r#"{"day_type":"wfh","priority":7}"#,
+        r#"{"day_type":"wfh","priority":["Projects",7]}"#,
     ] {
         add_raw(&db, "start_day", payload);
     }
     db.add_command(100, &Command::EndWorkday).unwrap();
 
     let pending = pending(&db);
-    assert_eq!(pending.len(), 8);
+    assert_eq!(pending.len(), 9);
     assert_eq!(
         pending[0].command,
         Err(CommandError::UnknownKind("make_tea".to_owned()))
     );
-    for broken in &pending[1..7] {
+    for broken in &pending[1..8] {
         assert!(
             matches!(
                 broken.command,
@@ -250,11 +258,11 @@ fn an_unreadable_command_does_not_hide_the_others() {
             "{broken:?}"
         );
     }
-    assert_eq!(pending[7].command, Ok(Command::EndWorkday));
+    assert_eq!(pending[8].command, Ok(Command::EndWorkday));
 }
 
 #[test]
-fn a_start_without_a_focus_may_leave_it_out() {
+fn a_start_without_a_priority_may_leave_it_out() {
     let db = db();
     add_raw(&db, "start_day", r#"{"day_type":"wfh"}"#);
     assert_eq!(pending(&db)[0].command, Ok(start(DayType::Wfh, None)));
@@ -302,4 +310,34 @@ fn sending_to_an_older_database_is_refused_and_leaves_it_as_it_was() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!((commands, version), (0, 1));
+}
+
+#[test]
+fn a_window_can_follow_what_becomes_of_its_command() {
+    let dir = TestDir::new("outcome");
+    let mut daemon = Db::open(&dir.db_file()).unwrap();
+    let send = |command: &Command| send_command(&dir.db_file(), 100, command).unwrap();
+    let started = send(&start(DayType::Weekend, None));
+    let refused = send(&Command::Replan);
+    let waiting = send(&Command::EndWorkday);
+
+    let window = Db::open_read_only(&dir.db_file()).unwrap();
+    let outcome = |id| window.command_outcome(id).unwrap();
+    assert_eq!(outcome(started), CommandOutcome::Pending);
+
+    daemon
+        .complete_command(started, 101, date(), &weekend(100))
+        .unwrap();
+    daemon.fail_command(refused, 101, "no planner").unwrap();
+    assert_eq!(outcome(started), CommandOutcome::Done);
+    assert_eq!(
+        outcome(refused),
+        CommandOutcome::Failed("no planner".to_owned())
+    );
+    assert_eq!(outcome(waiting), CommandOutcome::Pending);
+}
+
+#[test]
+fn the_outcome_of_a_command_that_does_not_exist_is_an_error() {
+    assert!(db().command_outcome(7).is_err());
 }

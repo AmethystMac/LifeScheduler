@@ -2,10 +2,14 @@
 //! closed, so the always-on daemon never carries the memory of the window toolkit. The next one
 //! opens as this one was left.
 
+#[cfg(test)]
+mod drawing;
+mod start_day;
 mod today;
 mod window_state;
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,10 +18,12 @@ use chrono::{Local, Utc};
 use eframe::egui;
 use tracing::{error, info, warn};
 
+use self::start_day::StartDayView;
 use self::today::TodayView;
 use self::window_state::{Position, Seen, WindowState};
 use crate::cli::Page;
 use crate::paths::AppPaths;
+use crate::platform::windows::page_signal::{self, PageSignals};
 use crate::platform::windows::single_instance::{SingleInstance, UI_MUTEX_NAME};
 use crate::platform::windows::{monitors, ui_window};
 use crate::{config_file, icon, logging};
@@ -26,6 +32,8 @@ const WINDOW_TITLE: &str = "LifeScheduler";
 const ICON_SIZE: u32 = 64;
 /// How often the window reads the database again and saves its own state if that has changed.
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
+/// The same while the tray app is about to answer.
+const REFRESH_SOON: Duration = Duration::from_millis(200);
 
 /// How often to look again while another UI process is still starting or closing.
 const CLAIM_PAUSE: Duration = Duration::from_millis(50);
@@ -33,13 +41,19 @@ const CLAIM_PAUSE: Duration = Duration::from_millis(50);
 const CLAIM_TRIES: u32 = 40;
 
 /// Shows the window until the user closes it, on `page` or on the one it had when it was last open.
-/// If the window is already open, brings it to the front instead.
+/// If the window is already open, brings it to the front on that page instead.
 pub fn run(page: Option<Page>) -> anyhow::Result<()> {
     let lock = claim(
         CLAIM_TRIES,
         CLAIM_PAUSE,
         || SingleInstance::acquire(UI_MUTEX_NAME).context("checking for an open window"),
-        || ui_window::bring_to_front(WINDOW_TITLE),
+        || {
+            // First, so that the window already changes while it comes to the front.
+            if let Some(page) = page {
+                page_signal::send(page.name());
+            }
+            ui_window::bring_to_front(WINDOW_TITLE)
+        },
     )?;
     let Some(_lock) = lock else {
         return Ok(());
@@ -67,8 +81,17 @@ fn show(page: Option<Page>, paths: &AppPaths) -> anyhow::Result<()> {
     }
     let boundary = config.config.settings.day_boundary;
     let state = state_to_open(&paths.window_file, page);
+    let order = config.config.planning_order();
+    let order = order.into_iter().map(str::to_owned).collect();
+    // Before there is a window: another process that finds one may ask for a page right away.
+    let signals = PageSignals::listen(&Page::ALL.map(Page::name))
+        .inspect_err(|e| warn!("the open window can't be sent to another page: {e}"))
+        .ok();
+    let (page_requests, requested_pages) = mpsc::channel();
     let app = MainWindow {
         today: TodayView::new(paths.db_file.clone(), Local, boundary),
+        start_day: StartDayView::new(paths.db_file.clone(), Local, boundary, order),
+        requested_pages,
         next_refresh: Instant::now(),
         state,
         saved_state: state,
@@ -92,9 +115,40 @@ fn show(page: Option<Page>, paths: &AppPaths) -> anyhow::Result<()> {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(WINDOW_TITLE, options, Box::new(|_| Ok(Box::new(app))))
+    let create = Box::new(move |cc: &eframe::CreationContext<'_>| {
+        if let Some(signals) = signals {
+            let ctx = cc.egui_ctx.clone();
+            // Ends together with the process.
+            thread::Builder::new()
+                .name("page-signals".to_owned())
+                .spawn(move || pass_on(&signals, &page_requests, &ctx))?;
+        }
+        Ok(Box::new(app) as Box<dyn eframe::App>)
+    });
+    eframe::run_native(WINDOW_TITLE, options, create)
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context("showing the window")
+}
+
+/// Sends every page that another process asks for to the window and wakes it up.
+fn pass_on(signals: &PageSignals, requests: &Sender<Page>, ctx: &egui::Context) {
+    loop {
+        match signals.wait() {
+            Ok(index) => {
+                let Some(&page) = Page::ALL.get(index) else {
+                    continue;
+                };
+                if requests.send(page).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                warn!("the open window can't be sent to another page any more: {e}");
+                return;
+            }
+        }
+    }
 }
 
 /// How to open the window: as `file` says, but on `page` if one is asked for, and never out of
@@ -116,6 +170,9 @@ fn state_to_open(file: &Path, page: Option<Page>) -> WindowState {
 /// Connects the pages to the clock and the screen, and remembers how the window looks.
 struct MainWindow {
     today: TodayView<Local>,
+    start_day: StartDayView<Local>,
+    /// Pages that other processes have asked for.
+    requested_pages: Receiver<Page>,
     next_refresh: Instant,
     state: WindowState,
     /// What `state_file` was last given.
@@ -125,6 +182,13 @@ struct MainWindow {
 }
 
 impl MainWindow {
+    /// Reads the database again.
+    fn refresh(&mut self) {
+        let now = Utc::now().timestamp();
+        self.today.refresh(now);
+        self.start_day.refresh(now);
+    }
+
     fn save_state(&mut self) {
         if self.state == self.saved_state {
             return;
@@ -141,6 +205,12 @@ impl eframe::App for MainWindow {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.state.observe(ctx.input(seen));
         let now = Instant::now();
+        if let Some(page) = self.requested_pages.try_iter().last() {
+            info!(?page, "asked for by another process");
+            self.state.page = page;
+            // What the window knows may be 2 seconds old.
+            self.next_refresh = now;
+        }
         // Dragging the window changes it many times a second.
         if now >= self.next_save {
             self.save_state();
@@ -152,12 +222,22 @@ impl eframe::App for MainWindow {
         let now = Instant::now();
         // Moving the mouse draws many times a second; that is no reason to read each time.
         if now >= self.next_refresh {
-            self.today.refresh(Utc::now().timestamp());
+            self.refresh();
             self.next_refresh = now + REFRESH_EVERY;
         }
-        egui::CentralPanel::default().show(ui, |ui| match self.state.page {
-            Page::Today => self.today.draw(ui),
+        let day_started = self.start_day.is_started();
+        self.state.page = page_to_show(self.state.page, day_started);
+        egui::CentralPanel::default().show(ui, |ui| {
+            page_buttons(ui, &mut self.state.page, day_started);
+            ui.separator();
+            match self.state.page {
+                Page::Today => self.today.draw(ui),
+                Page::StartDay => self.start_day.draw(ui, Utc::now().timestamp()),
+            }
         });
+        if self.start_day.is_answer_due() {
+            self.next_refresh = self.next_refresh.min(now + REFRESH_SOON);
+        }
         ui.ctx()
             .request_repaint_after(self.next_refresh.saturating_duration_since(now));
     }
@@ -165,6 +245,32 @@ impl eframe::App for MainWindow {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state();
     }
+}
+
+/// The page to show when `page` is asked for: a day is only started once.
+fn page_to_show(page: Page, day_started: bool) -> Page {
+    match page {
+        Page::StartDay if day_started => Page::Today,
+        page => page,
+    }
+}
+
+fn page_title(page: Page) -> &'static str {
+    match page {
+        Page::Today => "Today",
+        Page::StartDay => "Start day",
+    }
+}
+
+/// Draws a button for every page that can be shown, and changes `page` when one is clicked.
+fn page_buttons(ui: &mut egui::Ui, page: &mut Page, day_started: bool) {
+    ui.horizontal(|ui| {
+        for choice in Page::ALL {
+            if page_to_show(choice, day_started) == choice {
+                ui.selectable_value(page, choice, page_title(choice));
+            }
+        }
+    });
 }
 
 /// What the toolkit knows about the window right now.
@@ -267,6 +373,31 @@ mod tests {
             position.x < 90_000.0 && position.y < 90_000.0,
             "{position:?}"
         );
+    }
+
+    #[test]
+    fn a_started_day_leads_from_the_start_day_page_to_today() {
+        for (page, day_started, expected) in [
+            (Page::StartDay, false, Page::StartDay),
+            (Page::StartDay, true, Page::Today),
+            (Page::Today, false, Page::Today),
+            (Page::Today, true, Page::Today),
+        ] {
+            assert_eq!(page_to_show(page, day_started), expected);
+        }
+    }
+
+    #[test]
+    fn the_page_buttons_change_the_page_and_start_day_goes_once_it_is_done() {
+        let texts =
+            |day_started| drawing::texts(|ui| page_buttons(ui, &mut { Page::Today }, day_started));
+        assert_eq!(texts(false), ["Today", "Start day"]);
+        assert_eq!(texts(true), ["Today"]);
+        let mut page = Page::Today;
+        for (label, expected) in [("Start day", Page::StartDay), ("Today", Page::Today)] {
+            drawing::click(label, 0, |ui| page_buttons(ui, &mut page, false));
+            assert_eq!(page, expected);
+        }
     }
 
     const NEVER: u32 = u32::MAX;

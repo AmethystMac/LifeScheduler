@@ -49,13 +49,18 @@ impl Today {
     }
 }
 
-fn day_text<Tz: TimeZone>(day: &StoredDay, tz: &Tz) -> String {
-    let day_type = match day.day_type {
+/// What the user calls this kind of day.
+pub fn day_type_name(day_type: DayType) -> &'static str {
+    match day_type {
         DayType::Wfh => "Working from home",
         DayType::Evening => "Evening",
         DayType::Weekend => "Weekend",
         DayType::DayOff => "Day off",
-    };
+    }
+}
+
+fn day_text<Tz: TimeZone>(day: &StoredDay, tz: &Tz) -> String {
+    let day_type = day_type_name(day.day_type);
     let mut text = format!("{day_type}, started {}", time_text(day.started_at, tz));
     if let Some(ended_at) = day.work_ended_at {
         text += &format!(", workday ended {}", time_text(ended_at, tz));
@@ -150,6 +155,7 @@ mod tests {
     use lifescheduler_core::activity::ActivityState;
     use lifescheduler_core::spans::Span;
 
+    use super::super::drawing;
     use super::*;
 
     const MINUTE: i64 = 60;
@@ -325,22 +331,7 @@ mod tests {
 
     /// Every piece of text that `view` puts on the screen, drawn without a real window.
     fn drawn(view: &TodayView<FixedOffset>) -> Vec<String> {
-        fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
-            match shape {
-                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, texts)),
-                _ => {}
-            }
-        }
-        let mut output =
-            egui::Context::default().run_ui(egui::RawInput::default(), |ui| view.draw(ui));
-        // There is no screen to send the font image to; egui insists that this is on purpose.
-        output.textures_delta.clear();
-        let mut texts = Vec::new();
-        for clipped in &output.shapes {
-            collect(&clipped.shape, &mut texts);
-        }
-        texts
+        drawing::texts(|ui| view.draw(ui))
     }
 
     #[test]

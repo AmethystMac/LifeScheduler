@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use lifescheduler_storage::Db;
+use chrono::NaiveDate;
+use lifescheduler_core::day::DayType;
+use lifescheduler_storage::{Db, StoredDay};
 
 const TABLES: [&str; 8] = [
     "command",
@@ -44,7 +46,7 @@ fn temp_dir(test: &str) -> PathBuf {
 fn migration_creates_every_table_and_sets_the_version() {
     let db = Db::open_in_memory().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.schema_version().unwrap(), 3);
 }
 
 #[test]
@@ -58,7 +60,7 @@ fn migrating_twice_changes_nothing() {
         .unwrap();
     db.migrate().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.schema_version().unwrap(), 3);
     let rows: i64 = db
         .connection()
         .query_row("SELECT COUNT(*) FROM system_event", [], |r| r.get(0))
@@ -78,12 +80,48 @@ fn version_1_database_is_upgraded_and_keeps_its_rows() {
         raw.execute(INSERT_SPAN, []).unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.schema_version().unwrap(), 3);
     let rows: i64 = db
         .connection()
         .query_row("SELECT COUNT(*) FROM span", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_focus_from_version_2_becomes_the_first_of_the_priority() {
+    let dir = temp_dir("priority");
+    let path = dir.join("data.db");
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        for sql in [
+            include_str!("../src/sql/0001_init.sql"),
+            include_str!("../src/sql/0002_span_start_unique.sql"),
+            "INSERT INTO day (logical_date, day_type, focus_category, started_at, work_ended_at)
+             VALUES ('2026-12-21', 'wfh', 'Say \"hi\"', 100, 200),
+                    ('2026-12-22', 'evening', NULL, 300, NULL);",
+        ] {
+            raw.execute_batch(sql).unwrap();
+        }
+        raw.pragma_update(None, "user_version", 2).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    let day = |day| {
+        let date = NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        db.day_on(date).unwrap().unwrap()
+    };
+    assert_eq!(
+        day(21),
+        StoredDay {
+            day_type: DayType::Wfh,
+            priority: Some(vec!["Say \"hi\"".to_owned()]),
+            started_at: 100,
+            work_ended_at: Some(200),
+        }
+    );
+    assert_eq!(day(22).priority, None);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -125,7 +163,7 @@ fn file_database_uses_wal_and_survives_reopening() {
         assert_eq!(mode.to_lowercase(), "wal");
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.schema_version().unwrap(), 3);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

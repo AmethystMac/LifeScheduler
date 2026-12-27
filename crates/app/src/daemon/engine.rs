@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use chrono::{NaiveDate, TimeZone};
-use lifescheduler_core::activity::{self, Context};
+use lifescheduler_core::activity;
 use lifescheduler_core::config::Config;
+use lifescheduler_core::day::DayState;
 use lifescheduler_core::spans::{Span, SpanBuilder};
 use lifescheduler_core::time::{local_clock_time, logical_date};
 use lifescheduler_storage::{Db, PendingCommand, StorageError, StoredDay, SystemEvent};
@@ -16,33 +17,54 @@ use tracing::{error, info, warn};
 
 use super::commands;
 use super::events::Event;
-use crate::platform::ActivityProbe;
+use crate::platform::{ActivityProbe, ClickAction, Notification, Notifier};
 
 /// The longest a growing span stays unsaved, in seconds: what a crash can cost.
 const SAVE_EVERY_SECONDS: u64 = 60;
 /// How often to look for commands from the windows: how long a click may take to have an effect.
 const COMMANDS_EVERY: Duration = Duration::from_secs(1);
+/// The shortest time between two questions to start the day, in seconds. Waking the PC up and
+/// unlocking it right after should ask once.
+const ASK_AGAIN_AFTER: u64 = 60;
 /// How long quitting waits for the last save. Windows gives a closing app about 5 seconds.
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The tracking state and everything it needs. The caller says what time it is.
-pub struct Engine<P, Tz: TimeZone> {
+pub struct Engine<P, N, Tz: TimeZone> {
     db: Db,
     config: Config,
     probe: P,
+    notifier: N,
     tz: Tz,
     interval_seconds: u32,
     spans: SpanBuilder<Tz>,
     /// Closed spans that a failed save left behind.
     unsaved: Vec<Span>,
     last_save: i64,
+    /// The current logical day.
+    day: DayState,
+    /// Whether `day` is what the database says. If not, it is read again at the next chance.
+    day_known: bool,
+    /// When the user was last asked to start the day.
+    last_asked: Option<i64>,
+    report_needs_start: Box<dyn Fn(bool) + Send>,
+    reported_needs_start: Option<bool>,
     probe_failing: bool,
     commands_failing: bool,
+    day_failing: bool,
 }
 
-impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
-    /// Records the start and picks up where the last stored span ended.
-    pub fn start(mut db: Db, config: Config, probe: P, tz: Tz, now: i64) -> anyhow::Result<Self> {
+impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
+    /// Records the start, picks up where the last stored span ended and asks the user to start the
+    /// day if they haven't yet.
+    pub fn start(
+        mut db: Db,
+        config: Config,
+        probe: P,
+        notifier: N,
+        tz: Tz,
+        now: i64,
+    ) -> anyhow::Result<Self> {
         db.record_event(now, SystemEvent::AppStart)
             .context("recording the start of the app")?;
         let last_end = db
@@ -58,18 +80,115 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
             Some(_) => warn!("the last stored span ends in the future; was the clock wrong?"),
             None => {}
         }
-        Ok(Self {
+        let today = logical_date(now, &tz, config.settings.day_boundary)
+            .context("the PC's clock is out of range")?;
+        let mut engine = Self {
             db,
             config,
             probe,
+            notifier,
             tz,
             interval_seconds,
             spans,
             unsaved: Vec::new(),
             last_save: now,
+            day: DayState::new(today),
+            day_known: false,
+            last_asked: None,
+            report_needs_start: Box::new(|_| {}),
+            reported_needs_start: None,
             probe_failing: false,
             commands_failing: false,
-        })
+            day_failing: false,
+        };
+        if !engine.is_locked(now) {
+            engine.ask_to_start_the_day(now);
+        }
+        Ok(engine)
+    }
+
+    /// Calls `report` now and whenever it changes whether the user still has to start the day.
+    pub fn on_needs_start(mut self, report: impl Fn(bool) + Send + 'static) -> Self {
+        self.report_needs_start = Box::new(report);
+        self.reported_needs_start = None;
+        self.report_if_changed();
+        self
+    }
+
+    fn report_if_changed(&mut self) {
+        let needs_start = self.needs_start();
+        if self.reported_needs_start != Some(needs_start) {
+            self.reported_needs_start = Some(needs_start);
+            (self.report_needs_start)(needs_start);
+        }
+    }
+
+    /// Whether the user still has to start the day. Not if that is unknown: the day may well have
+    /// been started.
+    fn needs_start(&self) -> bool {
+        self.day_known && self.day.needs_start()
+    }
+
+    /// Makes `day` the one at `now`, reading it from the database if it isn't known yet.
+    fn update_day(&mut self, now: i64) {
+        let Some(date) = logical_date(now, &self.tz, self.config.settings.day_boundary) else {
+            return;
+        };
+        if self.day_known && date == self.day.date() {
+            return;
+        }
+        match self.stored_day(date) {
+            Ok(mut day) => {
+                day.set_work_mode(self.day.work_mode());
+                self.day = day;
+                self.day_known = true;
+                self.day_failing = false;
+            }
+            Err(e) => {
+                // Once per streak: this runs every few seconds.
+                if !self.day_failing {
+                    error!(%date, "could not read the day, will try again: {e:#}");
+                }
+                self.day.move_to(date);
+                self.day_known = false;
+                self.day_failing = true;
+            }
+        }
+        self.report_if_changed();
+    }
+
+    fn stored_day(&self, date: NaiveDate) -> anyhow::Result<DayState> {
+        let stored = self.db.day_on(date).context("reading the day")?;
+        commands::restore(date, stored.as_ref()).context("restoring the stored day")
+    }
+
+    /// Asks the user to start the day, unless they have done so or were asked just now.
+    fn ask_to_start_the_day(&mut self, now: i64) {
+        self.update_day(now);
+        let just_asked = self
+            .last_asked
+            .is_some_and(|at| now.abs_diff(at) < ASK_AGAIN_AFTER);
+        if just_asked || !self.needs_start() {
+            return;
+        }
+        let question = Notification {
+            title: "Ready to start your day?".to_owned(),
+            body: "Click to choose what kind of day it is.".to_owned(),
+            on_click: ClickAction::OpenStartDay,
+            tag: Some("start-day"),
+        };
+        match self.notifier.show(&question) {
+            Ok(()) => {
+                info!("asked the user to start the day");
+                self.last_asked = Some(now);
+            }
+            Err(e) => warn!("could not ask the user to start the day: {e:#}"),
+        }
+    }
+
+    /// Whether the screen is locked. If that can't be read, it counts as unlocked.
+    fn is_locked(&mut self, now: i64) -> bool {
+        self.probe.sample(now).is_ok_and(|sample| sample.locked)
     }
 
     /// Time between two readings.
@@ -87,6 +206,7 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
 
     /// Adds one reading to the spans. Returns whether that closed any.
     fn track(&mut self, now: i64) -> bool {
+        self.update_day(now);
         let sample = match self.probe.sample(now) {
             Ok(sample) => sample,
             Err(e) => {
@@ -103,13 +223,7 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
         let Some(local_time) = local_clock_time(now, &self.tz) else {
             return false;
         };
-        // Work Mode and starting the day don't exist yet.
-        let context = Context {
-            work_mode: false,
-            day_type: None,
-            local_time,
-            work_ended: false,
-        };
+        let context = self.day.context(local_time);
         let activity = activity::evaluate(&sample, &context, &self.config);
         let closed = self.spans.push(&sample, &activity);
         let changed = !closed.is_empty();
@@ -140,6 +254,16 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
         }
         if let Err(e) = self.db.record_event(at, event) {
             error!("could not record {event:?}: {e}");
+        }
+        let user_is_back = match event {
+            // The lock state can still be the old one at this moment.
+            SystemEvent::Unlock => true,
+            // The PC also wakes up by itself; then the unlock that follows is the time to ask.
+            SystemEvent::Resume | SystemEvent::Logon => !self.is_locked(at),
+            _ => false,
+        };
+        if user_is_back {
+            self.ask_to_start_the_day(at);
         }
     }
 
@@ -216,6 +340,8 @@ impl<P: ActivityProbe, Tz: TimeZone> Engine<P, Tz> {
             match self.result_of(&pending) {
                 Ok((date, day)) => {
                     self.db.complete_command(id, now(), date, &day)?;
+                    self.day_known = false;
+                    self.update_day(now());
                     info!(id, command = ?pending.command, "command carried out");
                 }
                 Err(e) => {
@@ -335,12 +461,13 @@ impl EngineHandle {
 }
 
 /// Runs `engine` on its own thread. `now` reads the clock, in UTC Unix seconds.
-pub fn spawn<P, Tz>(
-    engine: Engine<P, Tz>,
+pub fn spawn<P, N, Tz>(
+    engine: Engine<P, N, Tz>,
     now: impl Fn() -> i64 + Send + 'static,
 ) -> anyhow::Result<EngineHandle>
 where
     P: ActivityProbe + Send + 'static,
+    N: Notifier + Send + 'static,
     Tz: TimeZone + Send + 'static,
     Tz::Offset: Send,
 {
@@ -358,7 +485,7 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use chrono::{FixedOffset, NaiveDate};
-    use lifescheduler_core::activity::{AWAY, ActivityState};
+    use lifescheduler_core::activity::{AWAY, ActivityState, WORK};
     use lifescheduler_core::classify::UNCATEGORIZED;
     use lifescheduler_core::config::DEFAULT_CONFIG_TOML;
     use lifescheduler_core::day::DayType;
@@ -367,9 +494,10 @@ mod tests {
     use lifescheduler_storage::{Command, send_command};
 
     use super::*;
-    use crate::platform::fake::FakeProbe;
+    use crate::platform::fake::{FakeNotifier, FakeProbe};
+    use crate::platform::{ClickAction, Notification};
 
-    type TestEngine = Engine<FakeProbe, FixedOffset>;
+    type TestEngine = Engine<FakeProbe, FakeNotifier, FixedOffset>;
 
     const MINUTE: i64 = 60;
     const HOUR: i64 = 60 * MINUTE;
@@ -399,8 +527,12 @@ mod tests {
         FakeProbe::using("firefox.exe", "Two Sum - LeetCode")
     }
 
+    fn start_engine(db: Db, config: Config, probe: FakeProbe, now: i64) -> TestEngine {
+        Engine::start(db, config, probe, FakeNotifier::default(), tz(), now).unwrap()
+    }
+
     fn engine_with(db: Db, now: i64) -> TestEngine {
-        Engine::start(db, Config::built_in(), coding(), tz(), now).unwrap()
+        start_engine(db, Config::built_in(), coding(), now)
     }
 
     fn engine(now: i64) -> TestEngine {
@@ -641,7 +773,7 @@ mod tests {
         let t0 = eight_pm();
         let mut config = Config::built_in();
         config.settings.sample_interval_seconds = 1;
-        let engine = Engine::start(Db::open(&path).unwrap(), config, coding(), tz(), t0).unwrap();
+        let engine = start_engine(Db::open(&path).unwrap(), config, coding(), t0);
 
         // The fake clock moves one second per reading and reports each time it is read.
         let clock = AtomicI64::new(t0);
@@ -791,7 +923,7 @@ mod tests {
         let mut config = Config::built_in();
         config.settings.sample_interval_seconds = 10;
         let db = Db::open_in_memory().unwrap();
-        let mut engine = Engine::start(db, config, coding(), tz(), t0).unwrap();
+        let mut engine = start_engine(db, config, coding(), t0);
         engine.tick(t0);
         engine.tick(t0 + 10);
         engine.reload(Config::built_in(), t0 + 18);
@@ -836,7 +968,7 @@ mod tests {
         // Without the reload, the second reading would only come after a minute.
         let mut slow = Config::built_in();
         slow.settings.sample_interval_seconds = 60;
-        let engine = Engine::start(Db::open(&path).unwrap(), slow, notion(), tz(), t0).unwrap();
+        let engine = start_engine(Db::open(&path).unwrap(), slow, notion(), t0);
         let clock = AtomicI64::new(t0);
         let (tick_tx, ticks) = mpsc::channel();
         let handle = spawn(engine, move || {
@@ -867,14 +999,14 @@ mod tests {
     fn start_day(day_type: DayType) -> Command {
         Command::StartDay {
             day_type,
-            focus_category: None,
+            priority: None,
         }
     }
 
     fn day(day_type: DayType, started_at: i64, work_ended_at: Option<i64>) -> StoredDay {
         StoredDay {
             day_type,
-            focus_category: None,
+            priority: None,
             started_at,
             work_ended_at,
         }
@@ -1036,7 +1168,7 @@ mod tests {
         let t0 = eight_pm();
         let mut slow = Config::built_in();
         slow.settings.sample_interval_seconds = 60;
-        let engine = Engine::start(Db::open(&path).unwrap(), slow, coding(), tz(), t0).unwrap();
+        let engine = start_engine(Db::open(&path).unwrap(), slow, coding(), t0);
         let handle = spawn(engine, move || t0 + 5).unwrap();
         let window = Db::open_read_only(&path).unwrap();
         // One after the other, so the second one can't be found by the first look.
@@ -1065,7 +1197,209 @@ mod tests {
         let mut config = Config::built_in();
         config.settings.sample_interval_seconds = 0;
         let db = Db::open_in_memory().unwrap();
-        let engine = Engine::start(db, config, coding(), tz(), eight_pm()).unwrap();
+        let engine = start_engine(db, config, coding(), eight_pm());
         assert_eq!(engine.interval(), Duration::from_secs(1));
+    }
+
+    /// Carries out a start of the day as `day_type`, asked for at `at`.
+    fn start_the_day(engine: &mut TestEngine, day_type: DayType, at: i64) {
+        engine.db.add_command(at, &start_day(day_type)).unwrap();
+        engine.run_commands(|| at + 1);
+    }
+
+    /// How many notifications have been shown since the last call.
+    fn new_prompts(engine: &TestEngine) -> usize {
+        engine.notifier.shown.borrow_mut().drain(..).count()
+    }
+
+    #[test]
+    fn starting_the_app_asks_the_user_to_start_the_day() {
+        let engine = engine(eight_pm());
+        let shown = engine.notifier.shown.borrow();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            matches!(
+                &shown[0],
+                Notification {
+                    title,
+                    on_click: ClickAction::OpenStartDay,
+                    tag: Some(_),
+                    ..
+                } if title == "Ready to start your day?"
+            ),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn waking_up_and_unlocking_on_a_new_day_asks_exactly_once() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        start_the_day(&mut engine, DayType::Weekend, t0 + 1);
+        new_prompts(&engine);
+        let morning = t0 + 13 * HOUR;
+        engine.on_system_event(morning, SystemEvent::Resume);
+        engine.on_system_event(morning + 5, SystemEvent::Unlock);
+        assert_eq!(new_prompts(&engine), 1);
+    }
+
+    #[test]
+    fn every_unlock_and_wake_up_asks_until_the_day_is_started() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        assert_eq!(new_prompts(&engine), 1);
+        for (at, event) in [
+            (t0 + HOUR, SystemEvent::Unlock),
+            (t0 + 2 * HOUR, SystemEvent::Resume),
+            (t0 + 3 * HOUR, SystemEvent::Logon),
+        ] {
+            engine.on_system_event(at, event);
+            assert_eq!(new_prompts(&engine), 1, "{event:?}");
+        }
+        start_the_day(&mut engine, DayType::Evening, t0 + 4 * HOUR);
+        for event in [SystemEvent::Unlock, SystemEvent::Resume, SystemEvent::Logon] {
+            engine.on_system_event(t0 + 5 * HOUR, event);
+            assert_eq!(new_prompts(&engine), 0, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn other_events_do_not_ask() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        new_prompts(&engine);
+        for event in [
+            SystemEvent::Lock,
+            SystemEvent::Suspend,
+            SystemEvent::Logoff,
+            SystemEvent::ConfigReload,
+        ] {
+            engine.on_system_event(t0 + HOUR, event);
+        }
+        assert_eq!(new_prompts(&engine), 0);
+    }
+
+    #[test]
+    fn a_locked_screen_puts_the_question_off_until_the_unlock() {
+        let t0 = eight_pm();
+        let mut probe = coding();
+        probe.locked = true;
+        let mut engine = start_engine(Db::open_in_memory().unwrap(), Config::built_in(), probe, t0);
+        engine.on_system_event(t0 + 2, SystemEvent::Resume);
+        assert_eq!(new_prompts(&engine), 0);
+        // The lock state may still be the old one when the event arrives.
+        engine.on_system_event(t0 + 5, SystemEvent::Unlock);
+        assert_eq!(new_prompts(&engine), 1);
+    }
+
+    #[test]
+    fn a_question_that_could_not_be_shown_is_asked_at_the_next_unlock() {
+        let t0 = eight_pm();
+        let notifier = FakeNotifier {
+            broken: true,
+            ..FakeNotifier::default()
+        };
+        let db = Db::open_in_memory().unwrap();
+        let mut engine =
+            Engine::start(db, Config::built_in(), coding(), notifier, tz(), t0).unwrap();
+        assert_eq!(new_prompts(&engine), 1);
+        run_ticks(&mut engine, t0, t0 + 12);
+        engine.notifier.broken = false;
+        engine.on_system_event(t0 + 12, SystemEvent::Unlock);
+        assert_eq!(new_prompts(&engine), 1);
+        engine.stop(t0 + 12);
+        assert_eq!(saved_since(&engine, t0), [row(0, 10, PROJECTS)]);
+    }
+
+    #[test]
+    fn a_restart_remembers_that_the_day_was_started() {
+        let t0 = eight_pm();
+        let mut first = engine(t0);
+        start_the_day(&mut first, DayType::Evening, t0);
+        first.stop(t0 + 10);
+        let mut second = engine_with(first.db, t0 + HOUR);
+        second.on_system_event(t0 + 2 * HOUR, SystemEvent::Unlock);
+        assert_eq!(new_prompts(&second), 0);
+    }
+
+    #[test]
+    fn a_day_that_cannot_be_read_does_not_stop_tracking_and_nobody_is_asked() {
+        let t0 = eight_pm();
+        let db = Db::open_in_memory().unwrap();
+        db.connection()
+            .execute_batch(
+                "PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO day (logical_date, day_type, started_at)
+                 VALUES ('2026-12-26', 'nonsense', 1);",
+            )
+            .unwrap();
+        let mut engine = engine_with(db, t0);
+        run_ticks(&mut engine, t0, t0 + 12);
+        engine.on_system_event(t0 + 12, SystemEvent::Unlock);
+        assert_eq!(new_prompts(&engine), 0);
+        engine.stop(t0 + 12);
+        assert_eq!(saved_since(&engine, t0), [row(0, 10, PROJECTS)]);
+        // Once it can be read again, everything goes on as usual.
+        engine
+            .db
+            .connection()
+            .execute_batch("DELETE FROM day")
+            .unwrap();
+        engine.on_system_event(t0 + 20, SystemEvent::Unlock);
+        assert_eq!(new_prompts(&engine), 1);
+    }
+
+    /// The category of ten minutes without input, ending at `to`.
+    fn idle_category(engine: &mut TestEngine, to: i64) -> String {
+        engine.probe.last_input = Some(to - 10 * MINUTE);
+        run_ticks(engine, to - 10 * MINUTE, to);
+        engine.stop(to);
+        saved(engine).last().unwrap().category.clone()
+    }
+
+    #[test]
+    fn idle_time_counts_as_work_once_a_day_at_home_is_started() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        assert_eq!(idle_category(&mut engine, t0 + 10 * MINUTE), AWAY);
+        start_the_day(&mut engine, DayType::Wfh, t0 + 10 * MINUTE);
+        assert_eq!(idle_category(&mut engine, t0 + 20 * MINUTE), WORK);
+        let mut restarted = engine_with(engine.db, t0 + 20 * MINUTE);
+        assert_eq!(idle_category(&mut restarted, t0 + 30 * MINUTE), WORK);
+        let end = Command::EndWorkday;
+        restarted.db.add_command(t0 + 30 * MINUTE, &end).unwrap();
+        restarted.run_commands(|| t0 + 30 * MINUTE);
+        assert_eq!(idle_category(&mut restarted, t0 + 40 * MINUTE), AWAY);
+    }
+
+    #[test]
+    fn whether_the_day_needs_a_start_is_reported_when_it_changes() {
+        let t0 = eight_pm();
+        let (reports, reported) = mpsc::channel();
+        let new_reports = || reported.try_iter().collect::<Vec<bool>>();
+        let mut engine = engine(t0).on_needs_start(move |needs| reports.send(needs).unwrap());
+        assert_eq!(new_reports(), [true]);
+        run_ticks(&mut engine, t0, t0 + 10);
+        assert!(new_reports().is_empty());
+        start_the_day(&mut engine, DayType::Weekend, t0 + 10);
+        run_ticks(&mut engine, t0 + 12, t0 + 20);
+        assert_eq!(new_reports(), [false]);
+        // 04:00 on the 27th.
+        let boundary = t0 + 8 * HOUR;
+        engine.tick(boundary - 1);
+        assert!(new_reports().is_empty());
+        engine.tick(boundary);
+        assert_eq!(new_reports(), [true]);
+    }
+
+    #[test]
+    fn a_started_day_is_reported_as_such_from_the_beginning() {
+        let t0 = eight_pm();
+        let mut first = engine(t0);
+        start_the_day(&mut first, DayType::Weekend, t0);
+        let (reports, reported) = mpsc::channel();
+        let _second = engine_with(first.db, t0 + 10)
+            .on_needs_start(move |needs| reports.send(needs).unwrap());
+        assert_eq!(reported.try_iter().collect::<Vec<bool>>(), [false]);
     }
 }

@@ -295,3 +295,30 @@ fn error_display_names_the_line() {
         "{shown}"
     );
 }
+
+#[test]
+fn the_planning_order_is_the_priority_list_without_what_is_never_planned() {
+    // German is disabled; Games and Entertainment have no weekly target.
+    assert_eq!(
+        Config::built_in().planning_order(),
+        [
+            "Projects", "LeetCode", "Job prep", "English", "Japanese", "Hindi"
+        ]
+    );
+}
+
+#[test]
+fn categories_missing_from_the_priority_list_are_planned_last() {
+    for (priority, expected) in [
+        (r#"["English"]"#, ["English", "Projects"]),
+        ("[]", ["Projects", "English"]),
+        (
+            r#"["Games", "English", "Projects", "English"]"#,
+            ["English", "Projects"],
+        ),
+    ] {
+        let text = BASE.replace(r#"["Projects", "English"]"#, priority);
+        let config = Config::from_toml_str(&text).unwrap();
+        assert_eq!(config.planning_order(), expected, "{priority}");
+    }
+}

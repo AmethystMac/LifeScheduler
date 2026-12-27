@@ -4,7 +4,7 @@ use ::windows::Win32::Foundation::{LPARAM, WPARAM};
 use ::windows::Win32::System::Threading::GetCurrentThreadId;
 use ::windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostQuitMessage,
-    PostThreadMessageW, TranslateMessage, WM_QUIT,
+    PostThreadMessageW, TranslateMessage, WM_NULL, WM_QUIT,
 };
 
 /// Points at one thread's message loop so it can be asked to stop, even from another thread.
@@ -26,6 +26,12 @@ impl LoopHandle {
         // SAFETY: GetCurrentThreadId has no preconditions.
         let thread_id = unsafe { GetCurrentThreadId() };
         Self { thread_id }
+    }
+
+    /// Makes the loop go round once, so that it calls `after_message`.
+    pub fn wake(self) -> ::windows::core::Result<()> {
+        // SAFETY: only posts an empty message; no pointers involved.
+        unsafe { PostThreadMessageW(self.thread_id, WM_NULL, WPARAM(0), LPARAM(0)) }
     }
 
     /// Asks the loop to stop: [`run`] returns once it reaches this request.
@@ -68,8 +74,6 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use ::windows::Win32::UI::WindowsAndMessaging::WM_NULL;
-
     use super::*;
 
     // Long enough for a slow CI machine, short enough that a hang fails the test quickly.
@@ -111,9 +115,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         thread::spawn(move || {
             let main_loop = LoopHandle::current();
-            // SAFETY: posts an empty message to this thread; no pointers involved.
-            unsafe { PostThreadMessageW(main_loop.thread_id, WM_NULL, WPARAM(0), LPARAM(0)) }
-                .unwrap();
+            main_loop.wake().unwrap();
             let mut calls = 0;
             run(|| {
                 calls += 1;

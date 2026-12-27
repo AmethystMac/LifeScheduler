@@ -15,14 +15,11 @@ pub fn apply(
 ) -> anyhow::Result<StoredDay> {
     let mut state = restore(date, stored.as_ref()).context("restoring the stored day")?;
     match command {
-        Command::StartDay {
-            day_type,
-            focus_category,
-        } => {
+        Command::StartDay { day_type, priority } => {
             state.start(*day_type, at)?;
             Ok(StoredDay {
                 day_type: *day_type,
-                focus_category: focus_category.clone(),
+                priority: priority.clone(),
                 started_at: at,
                 work_ended_at: None,
             })
@@ -40,7 +37,7 @@ pub fn apply(
 }
 
 /// Repeats the steps of the stored day.
-fn restore(date: NaiveDate, stored: Option<&StoredDay>) -> Result<DayState, DayError> {
+pub fn restore(date: NaiveDate, stored: Option<&StoredDay>) -> Result<DayState, DayError> {
     let mut state = DayState::new(date);
     if let Some(day) = stored {
         state.start(day.day_type, day.started_at)?;
@@ -64,14 +61,14 @@ mod tests {
     fn start(day_type: DayType) -> Command {
         Command::StartDay {
             day_type,
-            focus_category: Some("LeetCode".to_owned()),
+            priority: Some(vec!["LeetCode".to_owned(), "Projects".to_owned()]),
         }
     }
 
     fn day(day_type: DayType, work_ended_at: Option<i64>) -> StoredDay {
         StoredDay {
             day_type,
-            focus_category: Some("LeetCode".to_owned()),
+            priority: Some(vec!["LeetCode".to_owned(), "Projects".to_owned()]),
             started_at: 100,
             work_ended_at,
         }
@@ -82,7 +79,7 @@ mod tests {
     }
 
     #[test]
-    fn starting_a_day_keeps_its_type_focus_and_time() {
+    fn starting_a_day_keeps_its_type_order_and_time() {
         for day_type in [
             DayType::Wfh,
             DayType::Evening,

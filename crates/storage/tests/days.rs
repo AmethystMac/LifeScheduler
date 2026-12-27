@@ -8,14 +8,14 @@ fn date(day: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
 }
 
-/// Adds rows given as SQL values: `(logical_date, day_type, focus_category, started_at,
+/// Adds rows given as SQL values: `(logical_date, day_type, priority, started_at,
 /// work_ended_at)`.
 fn db_with(values: &str) -> Db {
     let db = Db::open_in_memory().unwrap();
     db.connection()
         .execute_batch(&format!(
             "PRAGMA ignore_check_constraints = ON;
-             INSERT INTO day (logical_date, day_type, focus_category, started_at, work_ended_at)
+             INSERT INTO day (logical_date, day_type, priority, started_at, work_ended_at)
              VALUES {values};"
         ))
         .unwrap();
@@ -46,7 +46,7 @@ fn every_day_type_is_read_back() {
             db.day_on(date(day)).unwrap(),
             Some(StoredDay {
                 day_type,
-                focus_category: None,
+                priority: None,
                 started_at,
                 work_ended_at: None,
             })
@@ -55,10 +55,13 @@ fn every_day_type_is_read_back() {
 }
 
 #[test]
-fn the_focus_and_the_end_of_the_workday_are_read_back() {
-    let db = db_with("('2026-12-21', 'wfh', 'LeetCode', 100, 200)");
+fn the_priority_and_the_end_of_the_workday_are_read_back() {
+    let db = db_with(r#"('2026-12-21', 'wfh', '["LeetCode","Projects"]', 100, 200)"#);
     let day = db.day_on(date(21)).unwrap().unwrap();
-    assert_eq!(day.focus_category.as_deref(), Some("LeetCode"));
+    assert_eq!(
+        day.priority,
+        Some(vec!["LeetCode".to_owned(), "Projects".to_owned()])
+    );
     assert_eq!(day.work_ended_at, Some(200));
 }
 
@@ -72,4 +75,21 @@ fn an_unreadable_day_type_is_an_error_not_a_panic() {
             ..
         })
     ));
+}
+
+#[test]
+fn an_unreadable_priority_is_an_error_not_a_panic() {
+    for priority in ["LeetCode", "7", "[7]"] {
+        let db = db_with(&format!("('2026-12-21', 'wfh', '{priority}', 100, NULL)"));
+        assert!(
+            matches!(
+                db.day_on(date(21)),
+                Err(StorageError::UnreadableValue {
+                    column: "priority",
+                    ..
+                })
+            ),
+            "{priority}"
+        );
+    }
 }

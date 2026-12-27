@@ -11,6 +11,7 @@ use crate::StorageError;
 const MIGRATIONS: &[&str] = &[
     include_str!("sql/0001_init.sql"),
     include_str!("sql/0002_span_start_unique.sql"),
+    include_str!("sql/0003_day_priority.sql"),
 ];
 
 /// The schema version this build creates and understands.

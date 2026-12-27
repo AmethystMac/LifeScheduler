@@ -7,6 +7,8 @@ mod tray;
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use chrono::{Local, Utc};
@@ -59,19 +61,35 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
     info!(path = %paths.db_file.display(), schema = SCHEMA_VERSION, "database ready");
 
     let config_problem = loaded.error.as_ref().map(|e| e.summary.as_str());
-    let tray = Tray::new(&tray::tooltip(config_problem))?;
+    let mut tray = Tray::new(&tray::tooltip(config_problem))?;
     let main_loop = LoopHandle::current();
 
-    let engine = Engine::start(db, loaded.config, WindowsProbe::default(), Local, now())?;
+    let probe = WindowsProbe::default();
+    // The engine knows whether the day needs a start, but only this thread can change the menu.
+    let needs_start = Arc::new(AtomicBool::new(false));
+    let engine = Engine::start(db, loaded.config, probe, notifier.clone(), Local, now())?
+        .on_needs_start({
+            let needs_start = Arc::clone(&needs_start);
+            move |needs| {
+                needs_start.store(needs, Ordering::Relaxed);
+                if let Err(e) = main_loop.wake() {
+                    warn!("the tray menu may be out of date: {e}");
+                }
+            }
+        });
     let engine = engine::spawn(engine, now)?;
     let _watcher = watch_session(engine.clone(), main_loop)?;
     info!("tracking started");
     message_loop::run(|| {
+        if let Err(e) = tray.offer_start_day(needs_start.load(Ordering::Relaxed)) {
+            warn!("{e:#}");
+        }
         while let Some(choice) = tray.next_choice() {
             info!(?choice, "chosen from the tray");
             match choice {
                 TrayChoice::OpenWindow => open_window(None),
                 TrayChoice::OpenToday => open_window(Some(Page::Today)),
+                TrayChoice::StartDay => open_window(Some(Page::StartDay)),
                 TrayChoice::ReloadConfig => reload(&paths.config_file, &engine, &tray, &notifier),
                 TrayChoice::OpenConfigFile => open_config_file(&paths.config_file),
                 TrayChoice::Quit => {
@@ -171,6 +189,7 @@ fn notify_config_problem(notifier: &impl Notifier, title: &str, problem: &Config
         title: title.to_owned(),
         body: problem.summary.clone(),
         on_click: ClickAction::OpenConfigFile,
+        tag: None,
     };
     if let Err(e) = notifier.show(&notification) {
         warn!("could not show a notification: {e:#}");
@@ -191,6 +210,7 @@ fn create_notifier(paths: &AppPaths) -> WindowsNotifier {
         info!(?action, "notification clicked");
         match action {
             ClickAction::OpenConfigFile => open_config_file(&config_file),
+            ClickAction::OpenStartDay => open_window(Some(Page::StartDay)),
         }
     })
 }
@@ -286,6 +306,7 @@ mod tests {
                 title: "Config not reloaded".to_owned(),
                 body: problem,
                 on_click: ClickAction::OpenConfigFile,
+                tag: None,
             }]
         );
     }
@@ -319,6 +340,7 @@ mod tests {
                 title: "Using the built-in config".to_owned(),
                 body: loaded.error.unwrap().summary,
                 on_click: ClickAction::OpenConfigFile,
+                tag: None,
             }]
         );
     }

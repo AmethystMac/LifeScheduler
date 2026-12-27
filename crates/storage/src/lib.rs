@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 
-pub use commands::{Command, CommandError, PendingCommand, send_command};
+pub use commands::{Command, CommandError, CommandOutcome, PendingCommand, send_command};
 pub use days::StoredDay;
 pub use events::SystemEvent;
 pub use migrations::SCHEMA_VERSION;

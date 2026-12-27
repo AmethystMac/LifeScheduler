@@ -14,6 +14,7 @@ pub struct FakeProbe {
     pub title: &'static str,
     /// When the user last touched the keyboard or mouse; `None` means right now.
     pub last_input: Option<i64>,
+    pub locked: bool,
     /// Makes every reading fail.
     pub broken: bool,
 }
@@ -25,6 +26,7 @@ impl FakeProbe {
             exe,
             title,
             last_input: None,
+            locked: false,
             broken: false,
         }
     }
@@ -41,7 +43,7 @@ impl ActivityProbe for FakeProbe {
             idle_for: Duration::from_secs(idle),
             fullscreen: false,
             video_playing: false,
-            locked: false,
+            locked: self.locked,
         })
     }
 }

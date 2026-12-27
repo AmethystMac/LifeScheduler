@@ -40,6 +40,8 @@ pub enum TrayChoice {
     /// Show the window as it was.
     OpenWindow,
     OpenToday,
+    /// Show the page that starts the day.
+    StartDay,
     ReloadConfig,
     OpenConfigFile,
     Quit,
@@ -48,13 +50,63 @@ pub enum TrayChoice {
 /// The tray icon. Dropping it removes the icon from the notification area.
 pub struct Tray {
     icon: TrayIcon,
-    choices: Vec<(MenuId, TrayChoice)>,
+    menu: TrayMenu,
 }
 
 impl Tray {
     /// Creates the icon with `tooltip` and its menu.
     /// Must be called on the thread that runs the message loop.
     pub fn new(tooltip: &str) -> anyhow::Result<Self> {
+        let menu = TrayMenu::new()?;
+        let image = Icon::from_rgba(icon::circle_rgba(ICON_SIZE), ICON_SIZE, ICON_SIZE)
+            .context("building the tray icon image")?;
+        let icon = TrayIconBuilder::new()
+            .with_icon(image)
+            .with_tooltip(tooltip)
+            .with_menu(Box::new(menu.menu.clone()))
+            .with_menu_on_left_click(false)
+            .build()
+            .context("creating the tray icon")?;
+
+        Ok(Self { icon, menu })
+    }
+
+    /// The next choice that hasn't been handled yet.
+    pub fn next_choice(&self) -> Option<TrayChoice> {
+        next_choice(
+            TrayIconEvent::receiver().try_iter(),
+            MenuEvent::receiver().try_iter().map(|event| event.id),
+            &self.menu.choices,
+        )
+    }
+
+    /// Offers *Start day…* in the menu, or takes it away.
+    pub fn offer_start_day(&mut self, offer: bool) -> anyhow::Result<()> {
+        self.menu.offer_start_day(offer)
+    }
+
+    /// Replaces the text shown when the mouse is over the icon.
+    pub fn set_tooltip(&self, tooltip: &str) -> anyhow::Result<()> {
+        self.icon
+            .set_tooltip(Some(tooltip))
+            .context("changing the tray tooltip")
+    }
+}
+
+/// The menu of the tray icon.
+struct TrayMenu {
+    menu: Menu,
+    choices: Vec<(MenuId, TrayChoice)>,
+    /// Only in the menu while there is a day to start.
+    start_day: MenuItem,
+    offers_start_day: bool,
+}
+
+/// Where *Start day…* goes: right after *Open Today*.
+const START_DAY_POSITION: usize = 1;
+
+impl TrayMenu {
+    fn new() -> anyhow::Result<Self> {
         let menu = Menu::new();
         let mut choices = Vec::new();
         for (label, choice) in [
@@ -68,34 +120,28 @@ impl Tray {
                 .with_context(|| format!("adding {label} to the tray menu"))?;
             choices.push((item.id().clone(), choice));
         }
-
-        let image = Icon::from_rgba(icon::circle_rgba(ICON_SIZE), ICON_SIZE, ICON_SIZE)
-            .context("building the tray icon image")?;
-        let icon = TrayIconBuilder::new()
-            .with_icon(image)
-            .with_tooltip(tooltip)
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .build()
-            .context("creating the tray icon")?;
-
-        Ok(Self { icon, choices })
+        let start_day = MenuItem::new("Start day…", true, None);
+        choices.push((start_day.id().clone(), TrayChoice::StartDay));
+        Ok(Self {
+            menu,
+            choices,
+            start_day,
+            offers_start_day: false,
+        })
     }
 
-    /// The next choice that hasn't been handled yet.
-    pub fn next_choice(&self) -> Option<TrayChoice> {
-        next_choice(
-            TrayIconEvent::receiver().try_iter(),
-            MenuEvent::receiver().try_iter().map(|event| event.id),
-            &self.choices,
-        )
-    }
-
-    /// Replaces the text shown when the mouse is over the icon.
-    pub fn set_tooltip(&self, tooltip: &str) -> anyhow::Result<()> {
-        self.icon
-            .set_tooltip(Some(tooltip))
-            .context("changing the tray tooltip")
+    fn offer_start_day(&mut self, offer: bool) -> anyhow::Result<()> {
+        if offer == self.offers_start_day {
+            return Ok(());
+        }
+        // Also if it fails, so that it is tried once per change and not after every message.
+        self.offers_start_day = offer;
+        if offer {
+            self.menu.insert(&self.start_day, START_DAY_POSITION)
+        } else {
+            self.menu.remove(&self.start_day)
+        }
+        .context("changing the tray menu")
     }
 }
 
@@ -163,6 +209,51 @@ mod tests {
         let mut icon_events = icon_events.into_iter();
         let mut menu_events = menu_events.iter().map(MenuId::new);
         std::iter::from_fn(|| next_choice(&mut icon_events, &mut menu_events, &items)).collect()
+    }
+
+    fn labels(menu: &TrayMenu) -> Vec<String> {
+        let items = menu.menu.items();
+        items
+            .iter()
+            .map(|item| item.as_menuitem_unchecked().text())
+            .collect()
+    }
+
+    #[test]
+    fn start_day_is_in_the_menu_only_while_it_is_offered() {
+        let without = ["Open Today", "Reload config", "Open config file", "Quit"];
+        let with = [
+            "Open Today",
+            "Start day…",
+            "Reload config",
+            "Open config file",
+            "Quit",
+        ];
+        let mut menu = TrayMenu::new().unwrap();
+        assert_eq!(labels(&menu), without);
+        // Being told the same twice must not add it twice.
+        for (offer, expected) in [
+            (true, &with[..]),
+            (true, &with),
+            (false, &without),
+            (false, &without),
+            (true, &with),
+        ] {
+            menu.offer_start_day(offer).unwrap();
+            assert_eq!(labels(&menu), expected);
+        }
+    }
+
+    #[test]
+    fn choosing_start_day_is_understood() {
+        let mut menu = TrayMenu::new().unwrap();
+        menu.offer_start_day(true).unwrap();
+        let id = menu.menu.items()[1].id().clone();
+        let mut chosen = [id].into_iter();
+        assert_eq!(
+            next_choice(std::iter::empty(), &mut chosen, &menu.choices),
+            Some(TrayChoice::StartDay)
+        );
     }
 
     #[test]

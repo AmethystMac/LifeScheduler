@@ -20,12 +20,16 @@ pub struct Notification {
     pub title: String,
     pub body: String,
     pub on_click: ClickAction,
+    /// Makes this one replace an earlier one with the same tag, so that they don't pile up.
+    pub tag: Option<&'static str>,
 }
 
 /// What clicking a notification does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickAction {
     OpenConfigFile,
+    /// Show the page of the window that starts the day.
+    OpenStartDay,
 }
 
 /// Shows notifications.

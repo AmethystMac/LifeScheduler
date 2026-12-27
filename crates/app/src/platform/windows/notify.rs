@@ -21,6 +21,7 @@ const APP_ID: &str = "LifeScheduler";
 const DISPLAY_NAME: &str = "LifeScheduler";
 
 /// Shows notifications as Windows toasts.
+#[derive(Clone)]
 pub struct WindowsNotifier {
     on_click: Arc<dyn Fn(ClickAction) + Send + Sync>,
 }
@@ -34,12 +35,7 @@ impl WindowsNotifier {
     }
 
     fn show_toast(&self, notification: &Notification) -> ::windows::core::Result<()> {
-        let document = XmlDocument::new()?;
-        document.LoadXml(&HSTRING::from(toast_xml(
-            &notification.title,
-            &notification.body,
-        )))?;
-        let toast = ToastNotification::CreateToastNotification(&document)?;
+        let toast = toast(notification)?;
 
         let on_click = Arc::clone(&self.on_click);
         let action = notification.on_click;
@@ -99,6 +95,20 @@ fn register_as(app_id: &str, name: &str, icon: &Path) -> ::windows::core::Result
         .ok()?;
     }
     Ok(())
+}
+
+/// The toast for `notification`, not shown yet and without its click.
+fn toast(notification: &Notification) -> ::windows::core::Result<ToastNotification> {
+    let document = XmlDocument::new()?;
+    document.LoadXml(&HSTRING::from(toast_xml(
+        &notification.title,
+        &notification.body,
+    )))?;
+    let toast = ToastNotification::CreateToastNotification(&document)?;
+    if let Some(tag) = notification.tag {
+        toast.SetTag(&HSTRING::from(tag))?;
+    }
+    Ok(toast)
 }
 
 /// The toast as Windows wants it: a title, a line of text and no sound.
@@ -189,6 +199,19 @@ mod tests {
             .SelectSingleNode(&HSTRING::from("/toast/audio/@silent"))
             .unwrap();
         assert_eq!(audio.InnerText().unwrap(), "true");
+    }
+
+    #[test]
+    fn a_tag_makes_the_toast_replace_an_earlier_one() {
+        for (tag, expected) in [(Some("start-day"), "start-day"), (None, "")] {
+            let notification = Notification {
+                title: "title".to_owned(),
+                body: "body".to_owned(),
+                on_click: ClickAction::OpenStartDay,
+                tag,
+            };
+            assert_eq!(toast(&notification).unwrap().Tag().unwrap(), expected);
+        }
     }
 
     /// A registration under a name of its own, removed again afterwards.

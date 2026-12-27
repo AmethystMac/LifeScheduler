@@ -256,6 +256,28 @@ impl Config {
         &self.classifier
     }
 
+    /// The categories that get planned, highest priority first: the enabled productive ones in the
+    /// order of the priority list, then those the list leaves out.
+    pub fn planning_order(&self) -> Vec<&str> {
+        let planned = || {
+            self.categories
+                .iter()
+                .filter(|c| c.enabled && c.kind == CategoryKind::Productive)
+                .map(|c| c.name.get_ref().as_str())
+        };
+        let listed = self.priority.default.iter().map(|n| n.get_ref().as_str());
+        let mut order = Vec::new();
+        for name in listed
+            .filter(|&name| planned().any(|p| p == name))
+            .chain(planned())
+        {
+            if !order.contains(&name) {
+                order.push(name);
+            }
+        }
+        order
+    }
+
     /// The built-in default config.
     pub fn built_in() -> Self {
         Self::from_toml_str(DEFAULT_CONFIG_TOML)

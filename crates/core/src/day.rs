@@ -135,6 +135,11 @@ impl DayState {
         }
     }
 
+    /// Whether Work Mode is on.
+    pub fn work_mode(&self) -> bool {
+        self.work_mode
+    }
+
     /// Turns Work Mode on or off.
     pub fn set_work_mode(&mut self, on: bool) {
         self.work_mode = on;

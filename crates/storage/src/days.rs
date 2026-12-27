@@ -3,6 +3,7 @@
 use chrono::NaiveDate;
 use lifescheduler_core::day::DayType;
 use rusqlite::{Connection, params};
+use serde_json::json;
 
 use crate::{Db, StorageError};
 
@@ -10,8 +11,9 @@ use crate::{Db, StorageError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDay {
     pub day_type: DayType,
-    /// The category the user put first for this day, if any.
-    pub focus_category: Option<String>,
+    /// The user's order of the categories for this day, first one first. `None` means the
+    /// config's order.
+    pub priority: Option<Vec<String>>,
     pub started_at: i64,
     /// WFH days only: when the user ended the workday.
     pub work_ended_at: Option<i64>,
@@ -21,7 +23,7 @@ impl Db {
     /// The day with this logical date, or `None` if the user hasn't started it.
     pub fn day_on(&self, date: NaiveDate) -> Result<Option<StoredDay>, StorageError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT day_type, focus_category, started_at, work_ended_at
+            "SELECT day_type, priority, started_at, work_ended_at
              FROM day WHERE logical_date = ?1",
         )?;
         let mut rows = stmt.query([date.to_string()])?;
@@ -30,7 +32,7 @@ impl Db {
         };
         Ok(Some(StoredDay {
             day_type: day_type_from_text(row.get(0)?)?,
-            focus_category: row.get(1)?,
+            priority: priority_from_text(row.get(1)?)?,
             started_at: row.get(2)?,
             work_ended_at: row.get(3)?,
         }))
@@ -44,22 +46,35 @@ pub(crate) fn save_day(
     day: &StoredDay,
 ) -> Result<(), StorageError> {
     conn.execute(
-        "INSERT INTO day (logical_date, day_type, focus_category, started_at, work_ended_at)
+        "INSERT INTO day (logical_date, day_type, priority, started_at, work_ended_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (logical_date) DO UPDATE SET
              day_type = excluded.day_type,
-             focus_category = excluded.focus_category,
+             priority = excluded.priority,
              started_at = excluded.started_at,
              work_ended_at = excluded.work_ended_at",
         params![
             date.to_string(),
             day_type_to_text(day.day_type),
-            day.focus_category,
+            day.priority.as_ref().map(|names| json!(names).to_string()),
             day.started_at,
             day.work_ended_at,
         ],
     )?;
     Ok(())
+}
+
+fn priority_from_text(text: Option<String>) -> Result<Option<Vec<String>>, StorageError> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&text) {
+        Ok(names) => Ok(Some(names)),
+        Err(_) => Err(StorageError::UnreadableValue {
+            column: "priority",
+            value: text,
+        }),
+    }
 }
 
 pub(crate) fn day_type_to_text(day_type: DayType) -> &'static str {
