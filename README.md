@@ -25,7 +25,8 @@ rustup default stable-msvc
 cargo build                      # debug build
 cargo build --release            # target\release\lifescheduler.exe
 cargo run                        # start the tray app and track until you choose Quit
-cargo run -- --ui today          # show the Today window without the tray app
+cargo run -- --ui                # show the window without the tray app, as it was last time
+cargo run -- --ui today          # the same, on the Today page
 cargo run -- --probe             # log what the activity probes see, every 2 s
 ```
 
@@ -41,18 +42,25 @@ On first run the app creates `%APPDATA%\LifeScheduler\` with:
 | `config.toml` | Categories, rules, targets and day templates. Edit it by hand. |
 | `data.db` | SQLite database (WAL mode) with your tracked time, including window titles. |
 | `icon.png` | The icon shown on notifications, written again on every start. |
+| `window.toml` | Page, size and position of the window, written by the app. Delete it to go back to the defaults. |
 | `logs\lifescheduler.YYYY-MM-DD.log` | Daily log files; the last 14 are kept. |
 
 It also registers its name and icon for notifications under
 `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\LifeScheduler`.
 
-Only one copy runs at a time; starting a second one exits immediately.
+Only one copy runs at a time. Starting the app again while it is running opens its window.
 
-The tray icon's menu:
+Left-click the tray icon to open the window, or to bring it to the front if it is already open. It
+opens on the same page, at the same size and in the same place as when you closed it; if that place
+is on a screen that is gone, it moves to the nearest one. The window is a process of its own, so its
+memory is freed when you close it. Closing it leaves the tray app running, and quitting the tray app
+leaves the window open.
+
+Right-click the icon for the menu:
 
 | Item | What it does |
 |---|---|
-| *Open Today* | Shows today's date, whether the day has been started and the time per category so far. The window updates every 2 seconds. It is a process of its own, so its memory is freed when you close it, and it stays open if you quit the tray app. Only one can be open; choosing it again brings that one to the front. |
+| *Open Today* | Opens the window on the Today page: the date, whether the day has been started and the time per category so far, updated every 2 seconds. |
 | *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using and a notification shows the first problem; click it to open the file. The icon's tooltip shows the problem too, and the log lists them all. |
 | *Open config file* | Opens `config.toml` in Notepad. |
 | *Quit* | Saves and stops tracking. |

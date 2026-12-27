@@ -2,7 +2,7 @@
 
 use anyhow::Context;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::icon;
 
@@ -34,9 +34,11 @@ pub fn tooltip(config_problem: Option<&str>) -> String {
     cut
 }
 
-/// What the user can choose from the tray menu.
+/// What the user can ask for with the tray icon and its menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MenuChoice {
+pub enum TrayChoice {
+    /// Show the window as it was.
+    OpenWindow,
     OpenToday,
     ReloadConfig,
     OpenConfigFile,
@@ -46,7 +48,7 @@ pub enum MenuChoice {
 /// The tray icon. Dropping it removes the icon from the notification area.
 pub struct Tray {
     icon: TrayIcon,
-    choices: Vec<(MenuId, MenuChoice)>,
+    choices: Vec<(MenuId, TrayChoice)>,
 }
 
 impl Tray {
@@ -56,10 +58,10 @@ impl Tray {
         let menu = Menu::new();
         let mut choices = Vec::new();
         for (label, choice) in [
-            ("Open Today", MenuChoice::OpenToday),
-            ("Reload config", MenuChoice::ReloadConfig),
-            ("Open config file", MenuChoice::OpenConfigFile),
-            ("Quit", MenuChoice::Quit),
+            ("Open Today", TrayChoice::OpenToday),
+            ("Reload config", TrayChoice::ReloadConfig),
+            ("Open config file", TrayChoice::OpenConfigFile),
+            ("Quit", TrayChoice::Quit),
         ] {
             let item = MenuItem::new(label, true, None);
             menu.append(&item)
@@ -73,19 +75,20 @@ impl Tray {
             .with_icon(image)
             .with_tooltip(tooltip)
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .build()
             .context("creating the tray icon")?;
 
         Ok(Self { icon, choices })
     }
 
-    /// The next menu choice that hasn't been handled yet.
-    pub fn next_choice(&self) -> Option<MenuChoice> {
-        let event = MenuEvent::receiver().try_recv().ok()?;
-        self.choices
-            .iter()
-            .find(|(id, _)| *id == event.id)
-            .map(|&(_, choice)| choice)
+    /// The next choice that hasn't been handled yet.
+    pub fn next_choice(&self) -> Option<TrayChoice> {
+        next_choice(
+            TrayIconEvent::receiver().try_iter(),
+            MenuEvent::receiver().try_iter().map(|event| event.id),
+            &self.choices,
+        )
     }
 
     /// Replaces the text shown when the mouse is over the icon.
@@ -96,9 +99,116 @@ impl Tray {
     }
 }
 
+/// Takes events from the icon and the menu until one of them means something.
+fn next_choice(
+    mut icon_events: impl Iterator<Item = TrayIconEvent>,
+    mut menu_events: impl Iterator<Item = MenuId>,
+    choices: &[(MenuId, TrayChoice)],
+) -> Option<TrayChoice> {
+    // Most icon events only say that the mouse is over it; they must not hold up the menu.
+    if icon_events.any(|event| is_left_click(&event)) {
+        return Some(TrayChoice::OpenWindow);
+    }
+    menu_events.find_map(|chosen| {
+        choices
+            .iter()
+            .find(|(id, _)| *id == chosen)
+            .map(|&(_, choice)| choice)
+    })
+}
+
+/// Whether the left button was let go on the icon.
+fn is_left_click(event: &TrayIconEvent) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    use tray_icon::dpi::PhysicalPosition;
+    use tray_icon::{Rect, TrayIconId};
+
     use super::*;
+
+    fn click(button: MouseButton, button_state: MouseButtonState) -> TrayIconEvent {
+        TrayIconEvent::Click {
+            id: TrayIconId::new("test"),
+            position: PhysicalPosition::default(),
+            rect: Rect::default(),
+            button,
+            button_state,
+        }
+    }
+
+    fn mouse_move() -> TrayIconEvent {
+        TrayIconEvent::Move {
+            id: TrayIconId::new("test"),
+            position: PhysicalPosition::default(),
+            rect: Rect::default(),
+        }
+    }
+
+    /// Every choice made by these events, in the order they are handled.
+    fn choices(icon_events: Vec<TrayIconEvent>, menu_events: &[&str]) -> Vec<TrayChoice> {
+        let items = [
+            (MenuId::new("today"), TrayChoice::OpenToday),
+            (MenuId::new("quit"), TrayChoice::Quit),
+        ];
+        let mut icon_events = icon_events.into_iter();
+        let mut menu_events = menu_events.iter().map(MenuId::new);
+        std::iter::from_fn(|| next_choice(&mut icon_events, &mut menu_events, &items)).collect()
+    }
+
+    #[test]
+    fn a_left_click_opens_the_window_once() {
+        assert_eq!(
+            choices(
+                vec![
+                    mouse_move(),
+                    click(MouseButton::Left, MouseButtonState::Down),
+                    click(MouseButton::Left, MouseButtonState::Up),
+                    mouse_move(),
+                ],
+                &[]
+            ),
+            [TrayChoice::OpenWindow]
+        );
+    }
+
+    #[test]
+    fn other_buttons_and_moving_the_mouse_do_not_open_the_window() {
+        assert_eq!(
+            choices(
+                vec![
+                    mouse_move(),
+                    click(MouseButton::Right, MouseButtonState::Down),
+                    click(MouseButton::Right, MouseButtonState::Up),
+                    click(MouseButton::Middle, MouseButtonState::Up),
+                ],
+                &[]
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn a_menu_choice_is_found_behind_mouse_movement() {
+        assert_eq!(
+            choices(vec![mouse_move(), mouse_move()], &["today", "quit"]),
+            [TrayChoice::OpenToday, TrayChoice::Quit]
+        );
+    }
+
+    #[test]
+    fn an_unknown_menu_item_does_not_hide_the_next_one() {
+        assert_eq!(choices(vec![], &["bogus", "quit"]), [TrayChoice::Quit]);
+    }
 
     #[test]
     fn the_tooltip_is_just_the_name_when_the_config_is_fine() {

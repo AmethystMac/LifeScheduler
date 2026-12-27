@@ -15,8 +15,8 @@ use lifescheduler_storage::{Db, SCHEMA_VERSION, SystemEvent};
 use tracing::{error, info, warn};
 
 use self::engine::{Engine, EngineHandle};
-use self::tray::{MenuChoice, Tray};
-use crate::cli::View;
+use self::tray::{Tray, TrayChoice};
+use crate::cli::{self, Page};
 use crate::config_file::{self, ConfigFileError, LoadedConfig};
 use crate::icon;
 use crate::logging;
@@ -27,11 +27,13 @@ use crate::platform::windows::notify::{self, WindowsNotifier};
 use crate::platform::windows::session::{SessionEvent, SessionWatcher};
 use crate::platform::windows::single_instance::{DAEMON_MUTEX_NAME, SingleInstance};
 use crate::platform::{ClickAction, Notification, Notifier};
+use crate::ui;
 
-/// Runs the daemon until *Quit* is chosen. Returns at once if another copy is already running.
+/// Runs the daemon until *Quit* is chosen. If another copy is already running, shows the window
+/// instead: starting the app again means the user wants to see it.
 pub fn run() -> anyhow::Result<()> {
     let Some(_instance) = SingleInstance::acquire(DAEMON_MUTEX_NAME)? else {
-        return Ok(());
+        return ui::run(None);
     };
 
     let paths = AppPaths::resolve()?;
@@ -68,10 +70,11 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
         while let Some(choice) = tray.next_choice() {
             info!(?choice, "chosen from the tray");
             match choice {
-                MenuChoice::OpenToday => open_window(View::Today),
-                MenuChoice::ReloadConfig => reload(&paths.config_file, &engine, &tray, &notifier),
-                MenuChoice::OpenConfigFile => open_config_file(&paths.config_file),
-                MenuChoice::Quit => {
+                TrayChoice::OpenWindow => open_window(None),
+                TrayChoice::OpenToday => open_window(Some(Page::Today)),
+                TrayChoice::ReloadConfig => reload(&paths.config_file, &engine, &tray, &notifier),
+                TrayChoice::OpenConfigFile => open_config_file(&paths.config_file),
+                TrayChoice::Quit => {
                     if let Err(e) = main_loop.quit() {
                         error!("could not stop the message loop: {e}");
                     }
@@ -192,12 +195,13 @@ fn create_notifier(paths: &AppPaths) -> WindowsNotifier {
     })
 }
 
-/// Shows `view` in a process of its own. That process sees to it that only one window is open.
-fn open_window(view: View) {
+/// Shows the window in a process of its own, on `page` or as it was. That process sees to it that
+/// only one window is open.
+fn open_window(page: Option<Page>) {
     let started =
-        std::env::current_exe().and_then(|exe| Command::new(exe).args(view.args()).spawn());
+        std::env::current_exe().and_then(|exe| Command::new(exe).args(cli::ui_args(page)).spawn());
     if let Err(e) = started {
-        error!(?view, "could not open the window: {e}");
+        error!(?page, "could not open the window: {e}");
     }
 }
 

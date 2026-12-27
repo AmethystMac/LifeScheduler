@@ -1373,6 +1373,8 @@ dependencies = [
  "eframe",
  "lifescheduler-core",
  "lifescheduler-storage",
+ "serde",
+ "toml",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

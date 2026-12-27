@@ -11,33 +11,35 @@ pub enum Mode {
     Daemon,
     /// `--probe`: log what the activity probes see every few seconds, for checking them by hand.
     Probe,
-    /// `--ui <view>`: show one window until it is closed.
-    Ui(View),
+    /// `--ui [page]`: show the window until it is closed, on this page or on the one it had when
+    /// it was last open.
+    Ui(Option<Page>),
 }
 
-/// A window the exe can show.
+/// A page of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum View {
+pub enum Page {
     /// What happened today so far.
     Today,
 }
 
-impl View {
-    /// The word for this window on the command line.
-    fn name(self) -> &'static str {
+impl Page {
+    /// The word for this page on the command line and in the file with the window's state.
+    pub fn name(self) -> &'static str {
         match self {
-            View::Today => "today",
+            Page::Today => "today",
         }
     }
 
-    fn from_name(name: &str) -> Option<Self> {
-        [View::Today].into_iter().find(|view| view.name() == name)
+    /// The page called `name`, if there is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Page::Today].into_iter().find(|page| page.name() == name)
     }
+}
 
-    /// The arguments that make the exe show this window.
-    pub fn args(self) -> [&'static str; 2] {
-        [UI_FLAG, self.name()]
-    }
+/// The arguments that make the exe show the window, on `page` or as it was.
+pub fn ui_args(page: Option<Page>) -> Vec<&'static str> {
+    [UI_FLAG].into_iter().chain(page.map(Page::name)).collect()
 }
 
 /// Parses the arguments after the program name.
@@ -52,13 +54,13 @@ where
         [flag, extra, ..] if flag == "--probe" => {
             bail!("unexpected argument after --probe: {extra}")
         }
-        [flag] if flag == UI_FLAG => bail!("--ui needs the name of a window, e.g. --ui today"),
-        [flag, name] if flag == UI_FLAG => match View::from_name(name) {
-            Some(view) => Ok(Mode::Ui(view)),
-            None => bail!("unknown window after --ui: {name}"),
+        [flag] if flag == UI_FLAG => Ok(Mode::Ui(None)),
+        [flag, name] if flag == UI_FLAG => match Page::from_name(name) {
+            Some(page) => Ok(Mode::Ui(Some(page))),
+            None => bail!("unknown page after --ui: {name}"),
         },
         [flag, _, extra, ..] if flag == UI_FLAG => {
-            bail!("unexpected argument after the window name: {extra}")
+            bail!("unexpected argument after the page: {extra}")
         }
         [other, ..] => bail!("unknown argument: {other}"),
     }
@@ -78,26 +80,29 @@ mod tests {
     }
 
     #[test]
-    fn ui_flag_with_a_view_starts_that_window() {
+    fn ui_flag_with_a_page_starts_the_window_on_it() {
         assert_eq!(
             parse(args(&["--ui", "today"])).unwrap(),
-            Mode::Ui(View::Today)
+            Mode::Ui(Some(Page::Today))
         );
     }
 
     #[test]
-    fn the_arguments_of_a_view_start_that_view() {
-        assert_eq!(
-            parse(args(&View::Today.args())).unwrap(),
-            Mode::Ui(View::Today)
-        );
+    fn ui_flag_alone_starts_the_window_as_it_was() {
+        assert_eq!(parse(args(&["--ui"])).unwrap(), Mode::Ui(None));
     }
 
     #[test]
-    fn a_missing_or_unknown_view_is_an_error_that_says_what_is_wrong() {
+    fn the_arguments_for_a_page_start_that_page() {
+        for page in [None, Some(Page::Today)] {
+            assert_eq!(parse(args(&ui_args(page))).unwrap(), Mode::Ui(page));
+        }
+    }
+
+    #[test]
+    fn an_unknown_page_is_an_error_that_says_what_is_wrong() {
         for (list, part) in [
-            (&["--ui"][..], "--ui needs"),
-            (&["--ui", "tomorrow"], "tomorrow"),
+            (&["--ui", "tomorrow"][..], "tomorrow"),
             (&["--ui", "Today"], "Today"),
             (&["--ui", "today", "extra"], "extra"),
         ] {

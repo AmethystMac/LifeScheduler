@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
     match cli::parse(std::env::args().skip(1))? {
         cli::Mode::Daemon => daemon::run(),
         cli::Mode::Probe => probe::run(),
-        cli::Mode::Ui(view) => ui::run(view),
+        cli::Mode::Ui(page) => ui::run(page),
     }
 }
 
