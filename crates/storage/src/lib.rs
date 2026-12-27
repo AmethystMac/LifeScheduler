@@ -6,6 +6,7 @@ mod days;
 mod events;
 mod migrations;
 mod spans;
+mod work_mode;
 
 use std::path::Path;
 use std::time::Duration;

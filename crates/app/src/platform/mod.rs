@@ -26,10 +26,16 @@ pub struct Notification {
 
 /// What clicking a notification does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::enum_variant_names,
+    reason = "so far, every click opens something"
+)]
 pub enum ClickAction {
     OpenConfigFile,
     /// Show the page of the window that starts the day.
     OpenStartDay,
+    /// Show the Today page of the window.
+    OpenToday,
 }
 
 /// Shows notifications.

@@ -13,6 +13,11 @@ pub enum Event {
         at: i64,
         event: SystemEvent,
     },
+    /// The user turned Work Mode on or off.
+    WorkMode {
+        at: i64,
+        on: bool,
+    },
     /// Use this config from now on.
     ReloadConfig(Box<Config>),
     /// Save everything and end the thread.

@@ -34,7 +34,7 @@ work_end_prompt           = "18:00" # first "Has your workday ended?" question
 work_end_reprompt_minutes = 30      # asked again this often until answered
 
 [work_mode]
-still_working_reminder_minutes = 60 # "Still working?" while Work Mode is on
+still_working_reminder_minutes = 60 # "Still working?" while Work Mode is on; 0 = never
 
 # ---------------------------------------------------------------------------------------------
 # Categories

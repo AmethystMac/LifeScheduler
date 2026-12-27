@@ -1,7 +1,7 @@
 //! Tray icon and its menu.
 
 use anyhow::Context;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::icon;
@@ -42,6 +42,8 @@ pub enum TrayChoice {
     OpenToday,
     /// Show the page that starts the day.
     StartDay,
+    /// Turn Work Mode on, or off if it is on.
+    WorkMode,
     ReloadConfig,
     OpenConfigFile,
     Quit,
@@ -85,6 +87,11 @@ impl Tray {
         self.menu.offer_start_day(offer)
     }
 
+    /// Puts the check mark at *Work Mode*, or takes it away.
+    pub fn show_work_mode(&self, on: bool) {
+        self.menu.show_work_mode(on);
+    }
+
     /// Replaces the text shown when the mouse is over the icon.
     pub fn set_tooltip(&self, tooltip: &str) -> anyhow::Result<()> {
         self.icon
@@ -100,10 +107,13 @@ struct TrayMenu {
     /// Only in the menu while there is a day to start.
     start_day: MenuItem,
     offers_start_day: bool,
+    work_mode: CheckMenuItem,
 }
 
 /// Where *Start day…* goes: right after *Open Today*.
 const START_DAY_POSITION: usize = 1;
+/// Where *Work Mode* goes while *Start day…* isn't there: also after *Open Today*.
+const WORK_MODE_POSITION: usize = 1;
 
 impl TrayMenu {
     fn new() -> anyhow::Result<Self> {
@@ -120,6 +130,10 @@ impl TrayMenu {
                 .with_context(|| format!("adding {label} to the tray menu"))?;
             choices.push((item.id().clone(), choice));
         }
+        let work_mode = CheckMenuItem::new("Work Mode", true, false, None);
+        menu.insert(&work_mode, WORK_MODE_POSITION)
+            .context("adding Work Mode to the tray menu")?;
+        choices.push((work_mode.id().clone(), TrayChoice::WorkMode));
         let start_day = MenuItem::new("Start day…", true, None);
         choices.push((start_day.id().clone(), TrayChoice::StartDay));
         Ok(Self {
@@ -127,7 +141,16 @@ impl TrayMenu {
             choices,
             start_day,
             offers_start_day: false,
+            work_mode,
         })
+    }
+
+    /// Windows flips the check mark by itself on every click, so what counts is what is shown and
+    /// not what was asked for last.
+    fn show_work_mode(&self, on: bool) {
+        if self.work_mode.is_checked() != on {
+            self.work_mode.set_checked(on);
+        }
     }
 
     fn offer_start_day(&mut self, offer: bool) -> anyhow::Result<()> {
@@ -215,16 +238,26 @@ mod tests {
         let items = menu.menu.items();
         items
             .iter()
-            .map(|item| item.as_menuitem_unchecked().text())
+            .map(|item| match item.as_check_menuitem() {
+                Some(item) => item.text(),
+                None => item.as_menuitem_unchecked().text(),
+            })
             .collect()
     }
 
     #[test]
     fn start_day_is_in_the_menu_only_while_it_is_offered() {
-        let without = ["Open Today", "Reload config", "Open config file", "Quit"];
+        let without = [
+            "Open Today",
+            "Work Mode",
+            "Reload config",
+            "Open config file",
+            "Quit",
+        ];
         let with = [
             "Open Today",
             "Start day…",
+            "Work Mode",
             "Reload config",
             "Open config file",
             "Quit",
@@ -254,6 +287,27 @@ mod tests {
             next_choice(std::iter::empty(), &mut chosen, &menu.choices),
             Some(TrayChoice::StartDay)
         );
+    }
+
+    #[test]
+    fn choosing_work_mode_is_understood() {
+        let menu = TrayMenu::new().unwrap();
+        let mut chosen = [menu.work_mode.id().clone()].into_iter();
+        assert_eq!(
+            next_choice(std::iter::empty(), &mut chosen, &menu.choices),
+            Some(TrayChoice::WorkMode)
+        );
+    }
+
+    #[test]
+    fn the_check_mark_shows_what_it_is_told_even_after_a_click_flipped_it() {
+        let menu = TrayMenu::new().unwrap();
+        assert!(!menu.work_mode.is_checked());
+        for (flipped, on) in [(true, true), (false, true), (false, false), (true, false)] {
+            menu.work_mode.set_checked(flipped);
+            menu.show_work_mode(on);
+            assert_eq!(menu.work_mode.is_checked(), on, "flipped to {flipped}");
+        }
     }
 
     #[test]

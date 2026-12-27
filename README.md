@@ -6,7 +6,8 @@ you start it. It never touches the network.
 
 > Status: early. The app tracks your activity in the background and saves it to the database.
 > You can start the day and choose what comes first, and a plain window shows today's time per
-> category. Planning is not built yet, so the chosen order is only saved for now.
+> category. Work Mode counts all time as Work while you are in a meeting on another computer.
+> Planning is not built yet, so the chosen order is only saved for now.
 
 ## Requirements
 
@@ -73,6 +74,18 @@ If you ignore the notification, tracking goes on as usual and you are asked agai
 A day runs from `day_boundary` (04:00) to the same time the next morning. On a day working from home,
 time without input counts as Work from `work_start` (11:00) on.
 
+## Work Mode
+
+Turn on *Work Mode* in the tray menu when you work on another computer, for example in a meeting.
+While it is on, all time counts as Work, whatever this PC shows and even while it is locked.
+
+- After an hour, and every hour after that, a notification asks "Still working?". Change
+  `still_working_reminder_minutes` in `config.toml` for another interval; 0 turns the question off.
+- It never turns itself off while the app is running.
+- After a restart or a sleep it is still on if it is the same day. On the next day (from
+  `day_boundary` on) it is off, and you are asked to start the day as usual.
+- Time while the PC was off or asleep, or the app wasn't running, never counts as Work.
+
 ## Tray menu
 
 Right-click the icon for the menu:
@@ -81,6 +94,7 @@ Right-click the icon for the menu:
 |---|---|
 | *Open Today* | Opens the window on the Today page: the date, whether the day has been started and the time per category so far, updated every 2 seconds. |
 | *Start day…* | Opens the window on the Start day page. Only there until the day is started. |
+| *Work Mode* | Turns Work Mode on or off. The check mark shows whether it is on. |
 | *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using and a notification shows the first problem; click it to open the file. The icon's tooltip shows the problem too, and the log lists them all. |
 | *Open config file* | Opens `config.toml` in Notepad. |
 | *Quit* | Saves and stops tracking. |

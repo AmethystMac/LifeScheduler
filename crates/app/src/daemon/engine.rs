@@ -17,6 +17,7 @@ use tracing::{error, info, warn};
 
 use super::commands;
 use super::events::Event;
+use super::scheduler::reminder_is_due;
 use crate::platform::{ActivityProbe, ClickAction, Notification, Notifier};
 
 /// The longest a growing span stays unsaved, in seconds: what a crash can cost.
@@ -26,8 +27,37 @@ const COMMANDS_EVERY: Duration = Duration::from_secs(1);
 /// The shortest time between two questions to start the day, in seconds. Waking the PC up and
 /// unlocking it right after should ask once.
 const ASK_AGAIN_AFTER: u64 = 60;
+/// Work Mode from an earlier day only ends if the app wasn't running for this long, in seconds.
+/// A meeting that goes on past the day boundary must survive a short hiccup.
+const FORGET_WORK_MODE_AFTER: i64 = 5 * 60;
 /// How long quitting waits for the last save. Windows gives a closing app about 5 seconds.
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// What the tray shows about the day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    /// Whether the user still has to start the day.
+    pub needs_start: bool,
+    /// Whether Work Mode is on.
+    pub work_mode: bool,
+}
+
+/// Work Mode while it is on.
+#[derive(Debug, Clone, Copy)]
+struct WorkMode {
+    since: i64,
+    /// When the user was last asked whether they are still working; at first the same as `since`.
+    last_asked: i64,
+}
+
+impl WorkMode {
+    fn since(since: i64) -> Self {
+        Self {
+            since,
+            last_asked: since,
+        }
+    }
+}
 
 /// The tracking state and everything it needs. The caller says what time it is.
 pub struct Engine<P, N, Tz: TimeZone> {
@@ -41,14 +71,18 @@ pub struct Engine<P, N, Tz: TimeZone> {
     /// Closed spans that a failed save left behind.
     unsaved: Vec<Span>,
     last_save: i64,
+    /// When the app was last seen running.
+    last_seen: i64,
+    /// `None` while it is off. `day` always says the same.
+    work_mode: Option<WorkMode>,
     /// The current logical day.
     day: DayState,
     /// Whether `day` is what the database says. If not, it is read again at the next chance.
     day_known: bool,
     /// When the user was last asked to start the day.
     last_asked: Option<i64>,
-    report_needs_start: Box<dyn Fn(bool) + Send>,
-    reported_needs_start: Option<bool>,
+    report_status: Box<dyn Fn(Status) + Send>,
+    reported_status: Option<Status>,
     probe_failing: bool,
     commands_failing: bool,
     day_failing: bool,
@@ -70,6 +104,10 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
         let last_end = db
             .last_span_end()
             .context("looking up the last stored span")?;
+        let work_mode = db
+            .work_mode_since()
+            .context("looking up whether Work Mode is on")?
+            .map(WorkMode::since);
 
         let interval_seconds = interval_seconds(&config);
         let mut spans =
@@ -82,6 +120,9 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
         }
         let today = logical_date(now, &tz, config.settings.day_boundary)
             .context("the PC's clock is out of range")?;
+        let mut day = DayState::new(today);
+        day.set_work_mode(work_mode.is_some());
+        let last_seen = last_end.or(work_mode.map(|on| on.since)).unwrap_or(now);
         let mut engine = Self {
             db,
             config,
@@ -92,34 +133,40 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             spans,
             unsaved: Vec::new(),
             last_save: now,
-            day: DayState::new(today),
+            last_seen,
+            work_mode,
+            day,
             day_known: false,
             last_asked: None,
-            report_needs_start: Box::new(|_| {}),
-            reported_needs_start: None,
+            report_status: Box::new(|_| {}),
+            reported_status: None,
             probe_failing: false,
             commands_failing: false,
             day_failing: false,
         };
+        engine.forget_old_work_mode(now);
         if !engine.is_locked(now) {
             engine.ask_to_start_the_day(now);
         }
         Ok(engine)
     }
 
-    /// Calls `report` now and whenever it changes whether the user still has to start the day.
-    pub fn on_needs_start(mut self, report: impl Fn(bool) + Send + 'static) -> Self {
-        self.report_needs_start = Box::new(report);
-        self.reported_needs_start = None;
+    /// Calls `report` now and whenever the status changes.
+    pub fn on_status(mut self, report: impl Fn(Status) + Send + 'static) -> Self {
+        self.report_status = Box::new(report);
+        self.reported_status = None;
         self.report_if_changed();
         self
     }
 
     fn report_if_changed(&mut self) {
-        let needs_start = self.needs_start();
-        if self.reported_needs_start != Some(needs_start) {
-            self.reported_needs_start = Some(needs_start);
-            (self.report_needs_start)(needs_start);
+        let status = Status {
+            needs_start: self.needs_start(),
+            work_mode: self.day.work_mode(),
+        };
+        if self.reported_status != Some(status) {
+            self.reported_status = Some(status);
+            (self.report_status)(status);
         }
     }
 
@@ -186,6 +233,82 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
         }
     }
 
+    /// Turns Work Mode on or off, as the user asked at `at`.
+    /// If that can't be saved, nothing changes.
+    pub fn set_work_mode(&mut self, at: i64, on: bool) {
+        self.forget_old_work_mode(at);
+        if on == self.work_mode.is_some() {
+            return;
+        }
+        let saved = if on {
+            self.db.start_work_mode(at)
+        } else {
+            self.db.end_work_mode(at)
+        };
+        if let Err(e) = saved {
+            error!(on, "could not switch Work Mode: {e}");
+            return;
+        }
+        info!(on, "Work Mode switched");
+        self.use_work_mode(on.then(|| WorkMode::since(at)));
+        // So that the change counts from now and not from the next reading.
+        self.tick(at);
+    }
+
+    fn use_work_mode(&mut self, work_mode: Option<WorkMode>) {
+        self.work_mode = work_mode;
+        self.day.set_work_mode(work_mode.is_some());
+        self.report_if_changed();
+    }
+
+    /// Ends Work Mode if it was turned on on an earlier day and the app wasn't running since: the
+    /// PC was off or asleep, and the user starts afresh. While the app is running it never ends by
+    /// itself. Call this before anything at `now` is counted.
+    fn forget_old_work_mode(&mut self, now: i64) {
+        let last_seen = std::mem::replace(&mut self.last_seen, now);
+        let pause = FORGET_WORK_MODE_AFTER.max(2 * i64::from(self.interval_seconds));
+        let Some(work_mode) = self.work_mode else {
+            return;
+        };
+        let date = |at| logical_date(at, &self.tz, self.config.settings.day_boundary);
+        if now - last_seen < pause || date(work_mode.since) >= date(now) {
+            return;
+        }
+        info!("Work Mode was left on on an earlier day, so it is turned off");
+        if let Err(e) = self.db.end_work_mode(last_seen) {
+            // The next start of the app or of Work Mode closes it.
+            error!("could not save the end of Work Mode: {e}");
+        }
+        self.use_work_mode(None);
+    }
+
+    /// Asks the user every now and then whether they are still working while Work Mode is on.
+    fn ask_if_still_working(&mut self, now: i64) {
+        let every_minutes = self.config.work_mode.still_working_reminder_minutes;
+        let Some(work_mode) = &mut self.work_mode else {
+            return;
+        };
+        if !reminder_is_due(work_mode.since, every_minutes, work_mode.last_asked, now) {
+            return;
+        }
+        // Also if it can't be shown, so that it isn't tried again at every reading.
+        work_mode.last_asked = now;
+        let since = local_clock_time(work_mode.since, &self.tz)
+            .map_or(String::new(), |time| format!(" since {time}"));
+        let question = Notification {
+            title: "Still working?".to_owned(),
+            body: format!(
+                "Work Mode has been on{since}. Turn it off in the tray menu when you are done."
+            ),
+            on_click: ClickAction::OpenToday,
+            tag: Some("still-working"),
+        };
+        match self.notifier.show(&question) {
+            Ok(()) => info!("asked the user if they are still working"),
+            Err(e) => warn!("could not ask the user if they are still working: {e:#}"),
+        }
+    }
+
     /// Whether the screen is locked. If that can't be read, it counts as unlocked.
     fn is_locked(&mut self, now: i64) -> bool {
         self.probe.sample(now).is_ok_and(|sample| sample.locked)
@@ -196,12 +319,15 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
         Duration::from_secs(u64::from(self.interval_seconds))
     }
 
-    /// Takes one reading and saves if something changed or the last save is long enough ago.
+    /// Takes one reading, saves if something changed or the last save is long enough ago, and
+    /// shows a reminder if one is due.
     pub fn tick(&mut self, now: i64) {
+        self.forget_old_work_mode(now);
         let changed = self.track(now);
         if changed || now.abs_diff(self.last_save) >= SAVE_EVERY_SECONDS {
             self.save(now);
         }
+        self.ask_if_still_working(now);
     }
 
     /// Adds one reading to the spans. Returns whether that closed any.
@@ -382,6 +508,11 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             let wait = next.saturating_duration_since(Instant::now());
             match events.recv_timeout(wait) {
                 Ok(Event::System { at, event }) => self.on_system_event(at, event),
+                Ok(Event::WorkMode { at, on }) => {
+                    self.set_work_mode(at, on);
+                    // A click in the same second as the last reading only shows in the next one.
+                    next_tick = next_tick.min(Instant::now() + Duration::from_secs(1));
+                }
                 Ok(Event::ReloadConfig(config)) => {
                     self.reload(*config, now());
                     // Don't sit out the rest of a longer interval.
@@ -433,6 +564,13 @@ impl EngineHandle {
     pub fn system_event(&self, at: i64, event: SystemEvent) {
         if self.events.send(Event::System { at, event }).is_err() {
             error!("the engine is not running, so {event:?} is not recorded");
+        }
+    }
+
+    /// Turns Work Mode on or off, as the user asked at `at`.
+    pub fn set_work_mode(&self, at: i64, on: bool) {
+        if self.events.send(Event::WorkMode { at, on }).is_err() {
+            error!("the engine is not running, so Work Mode stays as it is");
         }
     }
 
@@ -1377,7 +1515,8 @@ mod tests {
         let t0 = eight_pm();
         let (reports, reported) = mpsc::channel();
         let new_reports = || reported.try_iter().collect::<Vec<bool>>();
-        let mut engine = engine(t0).on_needs_start(move |needs| reports.send(needs).unwrap());
+        let mut engine =
+            engine(t0).on_status(move |status| reports.send(status.needs_start).unwrap());
         assert_eq!(new_reports(), [true]);
         run_ticks(&mut engine, t0, t0 + 10);
         assert!(new_reports().is_empty());
@@ -1399,7 +1538,350 @@ mod tests {
         start_the_day(&mut first, DayType::Weekend, t0);
         let (reports, reported) = mpsc::channel();
         let _second = engine_with(first.db, t0 + 10)
-            .on_needs_start(move |needs| reports.send(needs).unwrap());
+            .on_status(move |status| reports.send(status.needs_start).unwrap());
         assert_eq!(reported.try_iter().collect::<Vec<bool>>(), [false]);
+    }
+
+    /// `(start, end)` of every Work Mode session, with times relative to `t0`.
+    fn sessions(db: &Db, t0: i64) -> Vec<(i64, Option<i64>)> {
+        let mut stmt = db
+            .connection()
+            .prepare("SELECT start_at - ?1, end_at - ?1 FROM work_mode_session ORDER BY id")
+            .unwrap();
+        stmt.query_map([t0], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// No reminders at all.
+    const NEVER: [i64; 0] = [];
+
+    /// Ticks every 2 s from `from` up to, not including, `to`. Returns how many seconds after
+    /// `t0` the user was asked whether they are still working.
+    fn reminders(engine: &mut TestEngine, t0: i64, from: i64, to: i64) -> Vec<i64> {
+        let mut asked = Vec::new();
+        engine.notifier.shown.borrow_mut().clear();
+        for now in (from..to).step_by(2) {
+            engine.tick(now);
+            for shown in engine.notifier.shown.borrow_mut().drain(..) {
+                assert_eq!(shown.title, "Still working?");
+                asked.push(now - t0);
+            }
+        }
+        asked
+    }
+
+    /// Makes every write to the database fail, or work again.
+    fn set_read_only(engine: &TestEngine, on: bool) {
+        engine
+            .db
+            .connection()
+            .pragma_update(None, "query_only", on)
+            .unwrap();
+    }
+
+    #[test]
+    fn work_mode_counts_as_work_exactly_while_it_is_on() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        run_ticks(&mut engine, t0, t0 + 61);
+        engine.set_work_mode(t0 + 61, true);
+        run_ticks(&mut engine, t0 + 62, t0 + 125);
+        engine.set_work_mode(t0 + 125, false);
+        run_ticks(&mut engine, t0 + 126, t0 + 181);
+        engine.stop(t0 + 181);
+        assert_eq!(
+            saved_since(&engine, t0),
+            [
+                row(0, 61, PROJECTS),
+                row(61, 125, WORK),
+                row(125, 180, PROJECTS),
+            ]
+        );
+        assert_eq!(saved(&engine)[1].state, ActivityState::WorkMode);
+        assert_eq!(sessions(&engine.db, t0), [(61, Some(125))]);
+    }
+
+    #[test]
+    fn a_locked_and_idle_pc_counts_as_work_in_work_mode_before_the_day_is_started() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.set_work_mode(t0, true);
+        engine.probe.locked = true;
+        engine.probe.last_input = Some(t0);
+        run_ticks(&mut engine, t0 + 2, t0 + 20 * MINUTE + 2);
+        engine.stop(t0 + 20 * MINUTE);
+        assert_eq!(saved_since(&engine, t0), [row(0, 20 * MINUTE, WORK)]);
+    }
+
+    #[test]
+    fn switching_to_the_same_state_again_changes_nothing() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.set_work_mode(t0, false);
+        assert_eq!(sessions(&engine.db, t0), []);
+        engine.set_work_mode(t0 + 10, true);
+        engine.set_work_mode(t0 + 12, true);
+        assert_eq!(sessions(&engine.db, t0), [(10, None)]);
+        engine.set_work_mode(t0 + 20, false);
+        engine.set_work_mode(t0 + 22, false);
+        assert_eq!(sessions(&engine.db, t0), [(10, Some(20))]);
+    }
+
+    #[test]
+    fn work_mode_asks_every_hour_whether_the_user_is_still_working() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        assert_eq!(reminders(&mut engine, t0, t0, t0 + 2 * HOUR), NEVER);
+        let on = t0 + 2 * HOUR;
+        engine.set_work_mode(on, true);
+        assert_eq!(
+            reminders(&mut engine, on, on, on + 2 * HOUR + 30 * MINUTE),
+            [HOUR, 2 * HOUR]
+        );
+        engine.set_work_mode(on + 2 * HOUR + 30 * MINUTE, false);
+        let off = on + 2 * HOUR + 30 * MINUTE;
+        assert_eq!(reminders(&mut engine, on, off, off + 2 * HOUR), NEVER);
+        // The hour starts again when it is turned on again.
+        let again = off + 2 * HOUR;
+        engine.set_work_mode(again, true);
+        assert_eq!(
+            reminders(&mut engine, again, again, again + HOUR + MINUTE),
+            [HOUR]
+        );
+    }
+
+    #[test]
+    fn the_reminder_says_since_when_and_opens_today() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.set_work_mode(t0 + 5 * MINUTE, true);
+        new_prompts(&engine);
+        run_ticks(&mut engine, t0 + 5 * MINUTE, t0 + 66 * MINUTE);
+        let shown = engine.notifier.shown.borrow();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].title, "Still working?");
+        assert!(shown[0].body.contains("20:05"), "{shown:?}");
+        assert_eq!(shown[0].on_click, ClickAction::OpenToday);
+        assert!(shown[0].tag.is_some());
+    }
+
+    #[test]
+    fn the_time_between_reminders_comes_from_the_config() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.set_work_mode(t0, true);
+        let mut config = Config::built_in();
+        config.work_mode.still_working_reminder_minutes = 20;
+        engine.reload(config.clone(), t0 + 2);
+        assert_eq!(
+            reminders(&mut engine, t0, t0 + 2, t0 + 50 * MINUTE),
+            [20 * MINUTE, 40 * MINUTE]
+        );
+        config.work_mode.still_working_reminder_minutes = 0;
+        engine.reload(config, t0 + 50 * MINUTE);
+        assert_eq!(
+            reminders(&mut engine, t0, t0 + 50 * MINUTE, t0 + 3 * HOUR),
+            NEVER
+        );
+    }
+
+    #[test]
+    fn a_reminder_that_cannot_be_shown_is_not_repeated_until_the_next_hour() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.set_work_mode(t0, true);
+        engine.notifier.broken = true;
+        assert_eq!(reminders(&mut engine, t0, t0, t0 + 90 * MINUTE), [HOUR]);
+        engine.stop(t0 + 90 * MINUTE);
+        assert_eq!(saved_since(&engine, t0), [row(0, 90 * MINUTE - 2, WORK)]);
+    }
+
+    #[test]
+    fn a_restart_on_the_same_day_keeps_work_mode_on() {
+        let t0 = eight_pm();
+        let mut first = engine(t0);
+        first.set_work_mode(t0, true);
+        run_ticks(&mut first, t0 + 2, t0 + 12);
+        first.stop(t0 + 10);
+
+        let back = t0 + 30 * MINUTE;
+        let mut second = engine_with(first.db, back);
+        assert_eq!(reminders(&mut second, t0, back, t0 + HOUR + MINUTE), [HOUR]);
+        second.stop(t0 + HOUR + MINUTE);
+        // Nobody knows what happened while the app was not running.
+        assert_eq!(
+            saved_since(&second, t0),
+            [
+                row(0, 10, WORK),
+                row(10, 30 * MINUTE, DEVICE_OFF),
+                row(30 * MINUTE, 61 * MINUTE - 2, WORK),
+            ]
+        );
+        assert_eq!(sessions(&second.db, t0), [(0, None)]);
+    }
+
+    #[test]
+    fn after_more_than_an_hour_off_the_user_is_asked_once_right_away() {
+        let t0 = eight_pm();
+        let mut first = engine(t0);
+        first.set_work_mode(t0, true);
+        first.stop(t0 + 2);
+        let back = t0 + 3 * HOUR + 30 * MINUTE;
+        let mut second = engine_with(first.db, back);
+        assert_eq!(
+            reminders(&mut second, t0, back, t0 + 4 * HOUR + MINUTE),
+            [back - t0, 4 * HOUR]
+        );
+    }
+
+    /// Checks that Work Mode from yesterday is gone at `morning`, after the app last tracked
+    /// something at `last_seen`.
+    fn assert_work_mode_forgotten(engine: &mut TestEngine, t0: i64, last_seen: i64, morning: i64) {
+        assert_eq!(
+            reminders(engine, t0, morning, morning + HOUR + MINUTE),
+            NEVER
+        );
+        engine.stop(morning + HOUR + MINUTE);
+        assert_eq!(
+            sessions(&engine.db, t0),
+            [(0, Some(last_seen - t0))],
+            "sessions"
+        );
+        let tomorrow = today().succ_opt().unwrap();
+        let categories: Vec<_> = engine
+            .db
+            .spans_on(tomorrow)
+            .unwrap()
+            .into_iter()
+            .map(|span| span.category)
+            .collect();
+        assert_eq!(categories, [DEVICE_OFF, PROJECTS]);
+    }
+
+    #[test]
+    fn starting_the_app_on_the_next_day_forgets_work_mode_and_asks_to_start_the_day() {
+        let t0 = eight_pm();
+        let mut first = engine(t0);
+        first.set_work_mode(t0, true);
+        run_ticks(&mut first, t0 + 2, t0 + 12);
+        first.stop(t0 + 10);
+
+        let morning = t0 + 13 * HOUR;
+        let mut second = engine_with(first.db, morning);
+        {
+            let shown = second.notifier.shown.borrow();
+            assert_eq!(shown.len(), 1, "{shown:?}");
+            assert_eq!(shown[0].on_click, ClickAction::OpenStartDay);
+        }
+        assert_work_mode_forgotten(&mut second, t0, t0 + 10, morning);
+    }
+
+    #[test]
+    fn waking_up_on_the_next_day_forgets_work_mode_and_asks_to_start_the_day() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.set_work_mode(t0, true);
+        run_ticks(&mut engine, t0 + 2, t0 + 12);
+        new_prompts(&engine);
+
+        let morning = t0 + 13 * HOUR;
+        engine.on_system_event(morning, SystemEvent::Resume);
+        engine.on_system_event(morning, SystemEvent::Unlock);
+        assert_eq!(new_prompts(&engine), 1);
+        assert_work_mode_forgotten(&mut engine, t0, t0 + 10, morning);
+    }
+
+    #[test]
+    fn turning_work_mode_on_right_after_waking_up_on_the_next_day_starts_a_new_session() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        engine.set_work_mode(t0, true);
+        run_ticks(&mut engine, t0 + 2, t0 + 12);
+        let morning = t0 + 13 * HOUR;
+        engine.set_work_mode(morning, true);
+        run_ticks(&mut engine, morning + 2, morning + 12);
+        assert_eq!(sessions(&engine.db, t0), [(0, Some(10)), (13 * HOUR, None)]);
+    }
+
+    #[test]
+    fn work_mode_stays_on_past_the_day_boundary_while_the_app_is_running() {
+        // 04:00 on the 27th.
+        let boundary = eight_pm() + 8 * HOUR;
+        let on = boundary - 10 * MINUTE;
+        let mut first = engine(on);
+        first.set_work_mode(on, true);
+        run_ticks(&mut first, on + 2, boundary + 10);
+        // A short pause is not the end of a meeting, nor is a quick restart.
+        let later = boundary + 4 * MINUTE;
+        run_ticks(&mut first, later, later + 12);
+        first.stop(later + 10);
+        let mut second = engine_with(first.db, later + 2 * MINUTE);
+        run_ticks(&mut second, later + 2 * MINUTE, later + 3 * MINUTE);
+        assert_eq!(sessions(&second.db, on), [(0, None)]);
+        assert!(second.day.work_mode());
+    }
+
+    #[test]
+    fn a_switch_that_cannot_be_saved_does_not_happen() {
+        let t0 = eight_pm();
+        let mut engine = engine(t0);
+        for (at, on) in [(t0, true), (t0 + 20, false)] {
+            set_read_only(&engine, true);
+            engine.set_work_mode(at, on);
+            assert_eq!(engine.day.work_mode(), !on);
+            set_read_only(&engine, false);
+            engine.set_work_mode(at + 10, on);
+            assert_eq!(engine.day.work_mode(), on);
+        }
+        assert_eq!(sessions(&engine.db, t0), [(10, Some(30))]);
+    }
+
+    #[test]
+    fn work_mode_is_reported_when_it_changes() {
+        let t0 = eight_pm();
+        let (reports, reported) = mpsc::channel();
+        let new_reports = || reported.try_iter().collect::<Vec<bool>>();
+        let mut first = engine(t0).on_status(move |status| reports.send(status.work_mode).unwrap());
+        assert_eq!(new_reports(), [false]);
+        first.set_work_mode(t0 + 1, true);
+        run_ticks(&mut first, t0 + 2, t0 + 10);
+        assert_eq!(new_reports(), [true]);
+        first.set_work_mode(t0 + 10, false);
+        assert_eq!(new_reports(), [false]);
+        first.set_work_mode(t0 + 12, true);
+        assert_eq!(new_reports(), [true]);
+        // Forgotten on the next day; the new day is reported too.
+        first.tick(t0 + 13 * HOUR);
+        assert_eq!(new_reports().last(), Some(&false));
+
+        first.set_work_mode(t0 + 13 * HOUR + 2, true);
+        let (reports, reported) = mpsc::channel();
+        let _second = engine_with(first.db, t0 + 14 * HOUR)
+            .on_status(move |status| reports.send(status.work_mode).unwrap());
+        assert_eq!(reported.try_iter().collect::<Vec<bool>>(), [true]);
+    }
+
+    #[test]
+    fn the_thread_switches_work_mode_without_waiting_for_the_next_reading() {
+        let path = temp_db("work-mode");
+        let t0 = eight_pm();
+        let mut slow = Config::built_in();
+        slow.settings.sample_interval_seconds = 60;
+        let engine = start_engine(Db::open(&path).unwrap(), slow, coding(), t0);
+        let handle = spawn(engine, move || t0).unwrap();
+        handle.set_work_mode(t0 + 10, true);
+        handle.set_work_mode(t0 + 40, false);
+        handle.stop(t0 + 50);
+        let db = Db::open_read_only(&path).unwrap();
+        assert_eq!(sessions(&db, t0), [(10, Some(40))]);
+        let work = db.category_totals(today()).unwrap();
+        assert!(
+            work.iter().any(|t| t.category == WORK && t.seconds == 30),
+            "{work:?}"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
