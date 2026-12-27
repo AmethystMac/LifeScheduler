@@ -11,13 +11,13 @@ use lifescheduler_core::activity;
 use lifescheduler_core::config::Config;
 use lifescheduler_core::day::DayState;
 use lifescheduler_core::spans::{Span, SpanBuilder};
-use lifescheduler_core::time::{local_clock_time, logical_date};
+use lifescheduler_core::time::{local_clock_time, logical_date, moment_in_day};
 use lifescheduler_storage::{Db, PendingCommand, StorageError, StoredDay, SystemEvent};
 use tracing::{error, info, warn};
 
 use super::commands;
 use super::events::Event;
-use super::scheduler::reminder_is_due;
+use super::scheduler::{question_is_due, reminder_is_due};
 use crate::platform::{ActivityProbe, ClickAction, Notification, Notifier};
 
 /// The longest a growing span stays unsaved, in seconds: what a crash can cost.
@@ -38,6 +38,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 pub struct Status {
     /// Whether the user still has to start the day.
     pub needs_start: bool,
+    /// Whether a workday is going on that the user can end.
+    pub workday_running: bool,
     /// Whether Work Mode is on.
     pub work_mode: bool,
 }
@@ -81,11 +83,16 @@ pub struct Engine<P, N, Tz: TimeZone> {
     day_known: bool,
     /// When the user was last asked to start the day.
     last_asked: Option<i64>,
+    /// When the user was last asked whether the workday has ended.
+    last_asked_about_work: Option<i64>,
+    /// The last day on which workdays that were left open on earlier days have been ended.
+    workdays_checked_on: Option<NaiveDate>,
     report_status: Box<dyn Fn(Status) + Send>,
     reported_status: Option<Status>,
     probe_failing: bool,
     commands_failing: bool,
     day_failing: bool,
+    workdays_failing: bool,
 }
 
 impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
@@ -138,11 +145,14 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             day,
             day_known: false,
             last_asked: None,
+            last_asked_about_work: None,
+            workdays_checked_on: None,
             report_status: Box::new(|_| {}),
             reported_status: None,
             probe_failing: false,
             commands_failing: false,
             day_failing: false,
+            workdays_failing: false,
         };
         engine.forget_old_work_mode(now);
         if !engine.is_locked(now) {
@@ -162,6 +172,7 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
     fn report_if_changed(&mut self) {
         let status = Status {
             needs_start: self.needs_start(),
+            workday_running: self.workday_since().is_some(),
             work_mode: self.day.work_mode(),
         };
         if self.reported_status != Some(status) {
@@ -174,6 +185,11 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
     /// been started.
     fn needs_start(&self) -> bool {
         self.day_known && self.day.needs_start()
+    }
+
+    /// When today's workday was started, while it is still going on. `None` also if that is unknown.
+    fn workday_since(&self) -> Option<i64> {
+        self.day.workday_since().filter(|_| self.day_known)
     }
 
     /// Makes `day` the one at `now`, reading it from the database if it isn't known yet.
@@ -230,6 +246,85 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
                 self.last_asked = Some(now);
             }
             Err(e) => warn!("could not ask the user to start the day: {e:#}"),
+        }
+    }
+
+    /// When a workday on `date` ends by itself.
+    fn latest_end_of_work(&self, date: NaiveDate) -> Option<i64> {
+        let latest = self.config.wfh.work_end_latest;
+        moment_in_day(date, latest, &self.tz, self.config.settings.day_boundary)
+    }
+
+    /// Ends today's workday once its latest end has passed, and on a new day the ones that were
+    /// left open before it, because the PC was off or asleep. They end when they should have.
+    fn end_late_workdays(&mut self, now: i64) {
+        self.update_day(now);
+        let today = self.day.date();
+        let is_late = self.workday_since().is_some()
+            && self.latest_end_of_work(today).is_some_and(|end| now >= end);
+        if !is_late && self.workdays_checked_on == Some(today) {
+            return;
+        }
+        // The user may have ended it while the app wasn't running. That comes first.
+        self.run_commands(|| now);
+        if self.commands_failing {
+            return;
+        }
+        let result = self.try_end_late_workdays(now);
+        if let Err(e) = &result
+            && !self.workdays_failing
+        {
+            // Once per streak: this runs every few seconds.
+            error!("could not end a workday that is over, will try again: {e}");
+        }
+        self.workdays_failing = result.is_err();
+        if result.is_ok() {
+            self.workdays_checked_on = Some(today);
+            self.day_known = false;
+            self.update_day(now);
+        }
+    }
+
+    fn try_end_late_workdays(&mut self, now: i64) -> Result<(), StorageError> {
+        for (date, started_at) in self.db.open_workdays()? {
+            let Some(latest) = self.latest_end_of_work(date).filter(|&end| now >= end) else {
+                continue;
+            };
+            self.db.end_workday(date, latest.max(started_at))?;
+            info!(%date, "the workday ended by itself");
+        }
+        Ok(())
+    }
+
+    /// Asks the user every now and then whether the workday has ended, from a certain time on. In
+    /// Work Mode or while the PC is locked, the question waits.
+    fn ask_if_workday_ended(&mut self, now: i64) {
+        let Some(started_at) = self.workday_since() else {
+            return;
+        };
+        let wfh = &self.config.wfh;
+        let boundary = self.config.settings.day_boundary;
+        let first = moment_in_day(self.day.date(), wfh.work_end_prompt, &self.tz, boundary);
+        let every_minutes = wfh.work_end_reprompt_minutes;
+        // Someone who starts the day late has just said that they are still working.
+        let last = self.last_asked_about_work.max(Some(started_at));
+        let is_due = first
+            .zip(last)
+            .is_some_and(|(first, last)| question_is_due(first, every_minutes, last, now));
+        if !is_due || self.work_mode.is_some() || self.is_locked(now) {
+            return;
+        }
+        // Also if it can't be shown, so that it isn't tried again at every reading.
+        self.last_asked_about_work = Some(now);
+        let question = Notification {
+            title: "Has your workday ended?".to_owned(),
+            body: "Click to see what you have done today and to end it.".to_owned(),
+            on_click: ClickAction::OpenEndWorkday,
+            tag: Some("end-workday"),
+        };
+        match self.notifier.show(&question) {
+            Ok(()) => info!("asked the user if the workday has ended"),
+            Err(e) => warn!("could not ask the user if the workday has ended: {e:#}"),
         }
     }
 
@@ -319,15 +414,18 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
         Duration::from_secs(u64::from(self.interval_seconds))
     }
 
-    /// Takes one reading, saves if something changed or the last save is long enough ago, and
-    /// shows a reminder if one is due.
+    /// Takes one reading, saves if something changed or the last save is long enough ago, ends the
+    /// workday if it is time, and shows a question if one is due.
     pub fn tick(&mut self, now: i64) {
         self.forget_old_work_mode(now);
+        // Before the reading, which would still count as Work.
+        self.end_late_workdays(now);
         let changed = self.track(now);
         if changed || now.abs_diff(self.last_save) >= SAVE_EVERY_SECONDS {
             self.save(now);
         }
         self.ask_if_still_working(now);
+        self.ask_if_workday_ended(now);
     }
 
     /// Adds one reading to the spans. Returns whether that closed any.
@@ -1138,8 +1236,11 @@ mod tests {
         Command::StartDay {
             day_type,
             priority: None,
+            work_done: false,
         }
     }
+
+    const END_WORKDAY: Command = Command::EndWorkday { priority: None };
 
     fn day(day_type: DayType, started_at: i64, work_ended_at: Option<i64>) -> StoredDay {
         StoredDay {
@@ -1171,20 +1272,20 @@ mod tests {
     fn commands_count_from_when_the_user_asked_not_from_when_they_are_read() {
         let t0 = eight_pm();
         let mut engine = engine(t0);
-        engine.db.add_command(t0, &start_day(DayType::Wfh)).unwrap();
+        engine
+            .db
+            .add_command(t0, &start_day(DayType::Workday))
+            .unwrap();
         engine.run_commands(|| t0 + 1);
         assert_eq!(
             engine.db.day_on(today()).unwrap(),
-            Some(day(DayType::Wfh, t0, None))
+            Some(day(DayType::Workday, t0, None))
         );
-        engine
-            .db
-            .add_command(t0 + 60, &Command::EndWorkday)
-            .unwrap();
+        engine.db.add_command(t0 + 60, &END_WORKDAY).unwrap();
         engine.run_commands(|| t0 + 61);
         assert_eq!(
             engine.db.day_on(today()).unwrap(),
-            Some(day(DayType::Wfh, t0, Some(t0 + 60)))
+            Some(day(DayType::Workday, t0, Some(t0 + 60)))
         );
         assert_eq!(
             outcomes(&engine),
@@ -1199,7 +1300,7 @@ mod tests {
         let add = |engine: &mut TestEngine, at, command| {
             engine.db.add_command(at, &command).unwrap();
         };
-        add(&mut engine, t0, start_day(DayType::Wfh));
+        add(&mut engine, t0, start_day(DayType::Workday));
         add(&mut engine, t0 + 1, start_day(DayType::Weekend));
         add(&mut engine, t0 + 2, Command::Replan);
         engine
@@ -1209,13 +1310,13 @@ mod tests {
                 "INSERT INTO command (created_at, kind, payload) VALUES (1, 'make_tea', '{}')",
             )
             .unwrap();
-        add(&mut engine, t0 + 3, Command::EndWorkday);
+        add(&mut engine, t0 + 3, END_WORKDAY);
 
         engine.run_commands(|| t0 + 5);
 
         assert_eq!(
             engine.db.day_on(today()).unwrap(),
-            Some(day(DayType::Wfh, t0, Some(t0 + 3)))
+            Some(day(DayType::Workday, t0, Some(t0 + 3)))
         );
         assert_eq!(
             outcomes(&engine),
@@ -1271,11 +1372,7 @@ mod tests {
     fn a_command_whose_result_cannot_be_saved_is_tried_again() {
         let t0 = eight_pm();
         let mut engine = engine(t0);
-        for command in [
-            Command::Replan,
-            start_day(DayType::Wfh),
-            Command::EndWorkday,
-        ] {
+        for command in [Command::Replan, start_day(DayType::Workday), END_WORKDAY] {
             engine.db.add_command(t0, &command).unwrap();
         }
         let read_only = |engine: &TestEngine, on: &str| {
@@ -1311,12 +1408,12 @@ mod tests {
         let window = Db::open_read_only(&path).unwrap();
         // One after the other, so the second one can't be found by the first look.
         for (at, command, expected) in [
-            (t0, start_day(DayType::Wfh), day(DayType::Wfh, t0, None)),
             (
-                t0 + 1,
-                Command::EndWorkday,
-                day(DayType::Wfh, t0, Some(t0 + 1)),
+                t0,
+                start_day(DayType::Workday),
+                day(DayType::Workday, t0, None),
             ),
+            (t0 + 1, END_WORKDAY, day(DayType::Workday, t0, Some(t0 + 1))),
         ] {
             send_command(&path, at, &command).unwrap();
             let give_up = Instant::now() + Duration::from_secs(10);
@@ -1394,7 +1491,7 @@ mod tests {
             engine.on_system_event(at, event);
             assert_eq!(new_prompts(&engine), 1, "{event:?}");
         }
-        start_the_day(&mut engine, DayType::Evening, t0 + 4 * HOUR);
+        start_the_day(&mut engine, DayType::Weekend, t0 + 4 * HOUR);
         for event in [SystemEvent::Unlock, SystemEvent::Resume, SystemEvent::Logon] {
             engine.on_system_event(t0 + 5 * HOUR, event);
             assert_eq!(new_prompts(&engine), 0, "{event:?}");
@@ -1453,7 +1550,7 @@ mod tests {
     fn a_restart_remembers_that_the_day_was_started() {
         let t0 = eight_pm();
         let mut first = engine(t0);
-        start_the_day(&mut first, DayType::Evening, t0);
+        start_the_day(&mut first, DayType::Weekend, t0);
         first.stop(t0 + 10);
         let mut second = engine_with(first.db, t0 + HOUR);
         second.on_system_event(t0 + 2 * HOUR, SystemEvent::Unlock);
@@ -1496,16 +1593,18 @@ mod tests {
     }
 
     #[test]
-    fn idle_time_counts_as_work_once_a_day_at_home_is_started() {
-        let t0 = eight_pm();
+    fn idle_time_counts_as_work_while_a_workday_is_running() {
+        let t0 = eight_pm() - 6 * HOUR;
         let mut engine = engine(t0);
         assert_eq!(idle_category(&mut engine, t0 + 10 * MINUTE), AWAY);
-        start_the_day(&mut engine, DayType::Wfh, t0 + 10 * MINUTE);
+        start_the_day(&mut engine, DayType::Workday, t0 + 10 * MINUTE);
         assert_eq!(idle_category(&mut engine, t0 + 20 * MINUTE), WORK);
         let mut restarted = engine_with(engine.db, t0 + 20 * MINUTE);
         assert_eq!(idle_category(&mut restarted, t0 + 30 * MINUTE), WORK);
-        let end = Command::EndWorkday;
-        restarted.db.add_command(t0 + 30 * MINUTE, &end).unwrap();
+        restarted
+            .db
+            .add_command(t0 + 30 * MINUTE, &END_WORKDAY)
+            .unwrap();
         restarted.run_commands(|| t0 + 30 * MINUTE);
         assert_eq!(idle_category(&mut restarted, t0 + 40 * MINUTE), AWAY);
     }
@@ -1883,5 +1982,305 @@ mod tests {
         );
         drop(db);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `hour`:`minute` local time on the test day; hours from 24 on are after midnight.
+    fn clock(hour: i64, minute: i64) -> i64 {
+        eight_pm() + (hour - 20) * HOUR + minute * MINUTE
+    }
+
+    /// An engine with a workday that was started at `at` and is still going on.
+    fn workday_since(at: i64) -> TestEngine {
+        let mut engine = engine(at);
+        start_the_day(&mut engine, DayType::Workday, at);
+        engine
+    }
+
+    /// Ticks every minute from `from` up to, not including, `to`. Returns when the user was asked
+    /// whether the workday has ended, as `HH:MM`.
+    fn asked(engine: &mut TestEngine, from: i64, to: i64) -> Vec<String> {
+        let mut times = Vec::new();
+        engine.notifier.shown.borrow_mut().clear();
+        for now in (from..to).step_by(60) {
+            engine.tick(now);
+            for shown in engine.notifier.shown.borrow_mut().drain(..) {
+                if shown.title == "Has your workday ended?" {
+                    times.push(local_clock_time(now, &tz()).unwrap().to_string());
+                }
+            }
+        }
+        times
+    }
+
+    /// When the workday of the test day ended.
+    fn work_ended_at(engine: &TestEngine) -> Option<i64> {
+        engine.db.day_on(today()).unwrap().unwrap().work_ended_at
+    }
+
+    /// The built-in config with a workday that ends by itself only late at night.
+    fn late_config() -> Config {
+        let mut config = Config::built_in();
+        config.wfh.work_end_latest = ClockTime::parse("23:30").unwrap();
+        config
+    }
+
+    #[test]
+    fn a_workday_asks_every_hour_from_18_00_until_it_ends_by_itself() {
+        let mut engine = workday_since(clock(10, 0));
+        assert_eq!(
+            asked(&mut engine, clock(10, 1), clock(27, 59)),
+            ["18:00", "19:00", "20:00"]
+        );
+        assert_eq!(work_ended_at(&engine), Some(clock(21, 0)));
+    }
+
+    #[test]
+    fn ending_the_workday_stops_the_question() {
+        let mut engine = workday_since(clock(10, 0));
+        assert_eq!(asked(&mut engine, clock(17, 0), clock(18, 10)), ["18:00"]);
+        engine.db.add_command(clock(18, 10), &END_WORKDAY).unwrap();
+        engine.run_commands(|| clock(18, 10));
+        assert_eq!(asked(&mut engine, clock(18, 11), clock(23, 0)), NOT_ASKED);
+        assert_eq!(work_ended_at(&engine), Some(clock(18, 10)));
+    }
+
+    const NOT_ASKED: [&str; 0] = [];
+
+    #[test]
+    fn only_a_workday_that_is_going_on_asks() {
+        let mut not_started = engine(clock(17, 0));
+        assert_eq!(
+            asked(&mut not_started, clock(17, 0), clock(23, 0)),
+            NOT_ASKED
+        );
+        for day_type in [DayType::Weekend, DayType::DayOff] {
+            let mut engine = engine(clock(17, 0));
+            start_the_day(&mut engine, day_type, clock(17, 0));
+            let asked = asked(&mut engine, clock(17, 1), clock(23, 0));
+            assert_eq!(asked, NOT_ASKED, "{day_type:?}");
+            assert_eq!(work_ended_at(&engine), None);
+        }
+        let mut evening = engine(clock(18, 30));
+        let command = Command::StartDay {
+            day_type: DayType::Workday,
+            priority: None,
+            work_done: true,
+        };
+        evening.db.add_command(clock(18, 30), &command).unwrap();
+        evening.run_commands(|| clock(18, 30));
+        assert_eq!(asked(&mut evening, clock(18, 31), clock(23, 0)), NOT_ASKED);
+        assert_eq!(work_ended_at(&evening), Some(clock(18, 30)));
+    }
+
+    #[test]
+    fn the_question_opens_the_page_that_ends_the_workday() {
+        let mut engine = workday_since(clock(10, 0));
+        new_prompts(&engine);
+        engine.tick(clock(18, 0));
+        let shown = engine.notifier.shown.borrow();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].title, "Has your workday ended?");
+        assert_eq!(shown[0].on_click, ClickAction::OpenEndWorkday);
+        assert!(shown[0].tag.is_some());
+    }
+
+    #[test]
+    fn the_times_of_the_question_and_of_the_end_come_from_the_config() {
+        let mut config = late_config();
+        config.wfh.work_end_prompt = ClockTime::parse("17:30").unwrap();
+        config.wfh.work_end_reprompt_minutes = 120;
+        let mut engine = workday_since(clock(10, 0));
+        engine.reload(config.clone(), clock(16, 0));
+        assert_eq!(
+            asked(&mut engine, clock(16, 1), clock(23, 0)),
+            ["17:30", "19:30", "21:30"]
+        );
+        engine.tick(clock(23, 30));
+        assert_eq!(work_ended_at(&engine), Some(clock(23, 30)));
+
+        config.wfh.work_end_reprompt_minutes = 0;
+        let mut once = workday_since(clock(10, 0));
+        once.reload(config, clock(16, 0));
+        assert_eq!(asked(&mut once, clock(16, 1), clock(23, 0)), ["17:30"]);
+    }
+
+    #[test]
+    fn a_workday_can_go_on_past_midnight() {
+        let mut config = Config::built_in();
+        config.wfh.work_end_prompt = ClockTime::parse("23:30").unwrap();
+        config.wfh.work_end_latest = ClockTime::parse("01:00").unwrap();
+        let mut engine = workday_since(clock(20, 0));
+        engine.reload(config, clock(20, 1));
+        assert_eq!(
+            asked(&mut engine, clock(20, 2), clock(27, 0)),
+            ["23:30", "00:30"]
+        );
+        assert_eq!(work_ended_at(&engine), Some(clock(25, 0)));
+    }
+
+    #[test]
+    fn a_workday_started_after_18_00_is_asked_about_on_the_next_hour() {
+        let mut engine = workday_since(clock(18, 20));
+        assert_eq!(
+            asked(&mut engine, clock(18, 21), clock(20, 30)),
+            ["19:00", "20:00"]
+        );
+    }
+
+    #[test]
+    fn after_a_restart_the_user_is_asked_once_right_away() {
+        let mut first = workday_since(clock(10, 0));
+        run_ticks(&mut first, clock(17, 0), clock(17, 1));
+        first.stop(clock(17, 1));
+        let mut second = engine_with(first.db, clock(18, 40));
+        assert_eq!(
+            asked(&mut second, clock(18, 40), clock(20, 30)),
+            ["18:40", "19:00", "20:00"]
+        );
+    }
+
+    #[test]
+    fn a_locked_pc_is_asked_about_after_the_unlock() {
+        let mut engine = workday_since(clock(10, 0));
+        engine.probe.locked = true;
+        assert_eq!(asked(&mut engine, clock(17, 0), clock(18, 25)), NOT_ASKED);
+        engine.probe.locked = false;
+        assert_eq!(
+            asked(&mut engine, clock(18, 25), clock(19, 30)),
+            ["18:25", "19:00"]
+        );
+    }
+
+    #[test]
+    fn work_mode_puts_the_question_off_until_it_is_turned_off() {
+        let mut engine = workday_since(clock(10, 0));
+        engine.set_work_mode(clock(17, 30), true);
+        assert_eq!(asked(&mut engine, clock(17, 31), clock(18, 40)), NOT_ASKED);
+        engine.set_work_mode(clock(18, 40), false);
+        let shown: Vec<_> = engine.notifier.shown.borrow_mut().drain(..).collect();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].on_click, ClickAction::OpenEndWorkday);
+        assert_eq!(asked(&mut engine, clock(18, 41), clock(19, 30)), ["19:00"]);
+    }
+
+    #[test]
+    fn a_question_that_cannot_be_shown_is_not_repeated_until_the_next_hour() {
+        let mut engine = workday_since(clock(10, 0));
+        engine.notifier.broken = true;
+        assert_eq!(
+            asked(&mut engine, clock(17, 0), clock(19, 30)),
+            ["18:00", "19:00"]
+        );
+    }
+
+    #[test]
+    fn idle_time_is_work_until_the_workday_ends_by_itself_and_away_after_that() {
+        for locked in [false, true] {
+            let mut engine = workday_since(clock(20, 30));
+            engine.probe.last_input = Some(clock(20, 30));
+            engine.probe.locked = locked;
+            run_ticks(&mut engine, clock(20, 30) + 2, clock(21, 30));
+            engine.stop(clock(21, 30));
+            let end = clock(21, 0) - clock(20, 30);
+            let rows = saved_since(&engine, clock(20, 30));
+            assert_eq!(rows.last(), Some(&row(end, end + 30 * MINUTE - 2, AWAY)));
+            assert!(
+                rows.contains(&row(2, end, WORK)) || rows.contains(&row(0, end, WORK)),
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_workday_that_ended_while_the_pc_was_asleep_ended_on_time() {
+        let mut engine = workday_since(clock(10, 0));
+        engine.tick(clock(19, 30));
+        new_prompts(&engine);
+        engine.on_system_event(clock(22, 15), SystemEvent::Resume);
+        engine.tick(clock(22, 15));
+        assert_eq!(work_ended_at(&engine), Some(clock(21, 0)));
+        assert_eq!(new_prompts(&engine), 0);
+    }
+
+    #[test]
+    fn a_workday_left_open_on_an_earlier_day_is_ended_on_time_too() {
+        // 09:00 on the next day.
+        let morning = clock(33, 0);
+        let mut asleep = workday_since(clock(10, 0));
+        asleep.tick(clock(19, 30));
+        asleep.on_system_event(morning, SystemEvent::Resume);
+        asleep.tick(morning);
+        assert_eq!(work_ended_at(&asleep), Some(clock(21, 0)));
+
+        let mut first = workday_since(clock(10, 0));
+        first.stop(clock(19, 30));
+        let mut second = engine_with(first.db, morning);
+        second.tick(morning);
+        assert_eq!(work_ended_at(&second), Some(clock(21, 0)));
+        assert!(second.needs_start());
+    }
+
+    #[test]
+    fn a_workday_started_after_its_latest_end_has_only_an_evening() {
+        let mut engine = workday_since(clock(22, 0));
+        assert_eq!(asked(&mut engine, clock(22, 1), clock(23, 30)), NOT_ASKED);
+        assert_eq!(work_ended_at(&engine), Some(clock(22, 0)));
+    }
+
+    #[test]
+    fn an_end_that_is_still_waiting_counts_before_the_automatic_one() {
+        let mut first = workday_since(clock(10, 0));
+        first.stop(clock(18, 0));
+        // Clicked while the app was not running.
+        let order = Some(vec!["LeetCode".to_owned()]);
+        let command = Command::EndWorkday {
+            priority: order.clone(),
+        };
+        first.db.add_command(clock(18, 30), &command).unwrap();
+        let mut second = engine_with(first.db, clock(22, 0));
+        second.tick(clock(22, 0));
+        let day = second.db.day_on(today()).unwrap().unwrap();
+        assert_eq!(
+            (day.work_ended_at, day.priority),
+            (Some(clock(18, 30)), order)
+        );
+    }
+
+    #[test]
+    fn an_automatic_end_that_cannot_be_saved_is_tried_again() {
+        let mut engine = workday_since(clock(10, 0));
+        engine.tick(clock(20, 59));
+        set_read_only(&engine, true);
+        engine.tick(clock(21, 0));
+        assert_eq!(work_ended_at(&engine), None);
+        set_read_only(&engine, false);
+        engine.tick(clock(21, 5));
+        assert_eq!(work_ended_at(&engine), Some(clock(21, 0)));
+    }
+
+    #[test]
+    fn whether_a_workday_is_running_is_reported_when_it_changes() {
+        let (reports, reported) = mpsc::channel();
+        let new_reports = || {
+            let mut new: Vec<bool> = reported.try_iter().collect();
+            new.dedup();
+            new
+        };
+        let mut engine = engine(clock(17, 0))
+            .on_status(move |status| reports.send(status.workday_running).unwrap());
+        assert_eq!(new_reports(), [false]);
+        start_the_day(&mut engine, DayType::Workday, clock(17, 0));
+        assert_eq!(new_reports(), [true]);
+        engine.db.add_command(clock(18, 0), &END_WORKDAY).unwrap();
+        engine.run_commands(|| clock(18, 0));
+        assert_eq!(new_reports(), [false]);
+
+        let mut late = workday_since(clock(20, 0));
+        let (reports, reported) = mpsc::channel();
+        late = late.on_status(move |status| reports.send(status.workday_running).unwrap());
+        late.tick(clock(20, 59));
+        assert_eq!(reported.try_iter().collect::<Vec<bool>>(), [true]);
+        late.tick(clock(21, 0));
+        assert_eq!(reported.try_iter().collect::<Vec<bool>>(), [false]);
     }
 }

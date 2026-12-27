@@ -10,6 +10,8 @@ use lifescheduler_core::time::{ClockTime, local_clock_time, logical_date};
 use lifescheduler_storage::{CategoryTotal, Db, StoredDay};
 use tracing::warn;
 
+use super::opened;
+
 /// What the database knows about one logical day.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Today {
@@ -52,8 +54,7 @@ impl Today {
 /// What the user calls this kind of day.
 pub fn day_type_name(day_type: DayType) -> &'static str {
     match day_type {
-        DayType::Wfh => "Working from home",
-        DayType::Evening => "Evening",
+        DayType::Workday => "Workday",
         DayType::Weekend => "Weekend",
         DayType::DayOff => "Day off",
     }
@@ -63,7 +64,11 @@ fn day_text<Tz: TimeZone>(day: &StoredDay, tz: &Tz) -> String {
     let day_type = day_type_name(day.day_type);
     let mut text = format!("{day_type}, started {}", time_text(day.started_at, tz));
     if let Some(ended_at) = day.work_ended_at {
-        text += &format!(", workday ended {}", time_text(ended_at, tz));
+        text += &if ended_at > day.started_at {
+            format!(", workday ended {}", time_text(ended_at, tz))
+        } else {
+            " after work".to_owned()
+        };
     }
     text
 }
@@ -72,7 +77,7 @@ fn time_text<Tz: TimeZone>(at: i64, tz: &Tz) -> String {
     local_clock_time(at, tz).map_or("at an unknown time".to_owned(), |time| time.to_string())
 }
 
-fn duration_text(seconds: i64) -> String {
+pub fn duration_text(seconds: i64) -> String {
     let minutes = seconds / 60;
     match (minutes / 60, minutes % 60) {
         (0, 0) => "under 1 min".to_owned(),
@@ -117,14 +122,7 @@ impl<Tz: TimeZone> TodayView<Tz> {
     }
 
     fn read(&mut self, now: i64) -> anyhow::Result<Vec<String>> {
-        let db = match &mut self.db {
-            Some(db) => db,
-            closed => {
-                let db = Db::open_read_only(&self.db_file)
-                    .with_context(|| format!("opening {}", self.db_file.display()))?;
-                closed.insert(db)
-            }
-        };
+        let db = opened(&mut self.db, &self.db_file)?;
         let today = Today::read(db, now, &self.tz, self.boundary)?;
         Ok(today.lines(&self.tz))
     }
@@ -226,8 +224,7 @@ mod tests {
     #[test]
     fn a_started_day_shows_its_type_and_local_start_time() {
         for (day_type, text) in [
-            ("wfh", "Working from home, started 09:05"),
-            ("evening", "Evening, started 09:05"),
+            ("workday", "Workday, started 09:05"),
             ("weekend", "Weekend, started 09:05"),
             ("day_off", "Day off, started 09:05"),
         ] {
@@ -243,13 +240,24 @@ mod tests {
         start_day(
             &db,
             "2026-12-21",
-            "wfh",
+            "workday",
             at(21, 10, 58),
             Some(at(21, 18, 10)),
         );
         assert_eq!(
             lines(&db, at(21, 19, 0))[1],
-            "Working from home, started 10:58, workday ended 18:10"
+            "Workday, started 10:58, workday ended 18:10"
+        );
+    }
+
+    #[test]
+    fn a_day_started_after_work_says_so() {
+        let db = Db::open_in_memory().unwrap();
+        let home = at(21, 18, 40);
+        start_day(&db, "2026-12-21", "workday", home, Some(home));
+        assert_eq!(
+            lines(&db, at(21, 19, 0))[1],
+            "Workday, started 18:40 after work"
         );
     }
 

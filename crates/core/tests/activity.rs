@@ -37,21 +37,21 @@ fn idle(mut sample: Sample, minutes: u64) -> Sample {
     sample
 }
 
-/// An Evening day at 21:30, Work Mode off.
+/// The evening of a workday at 21:30, Work Mode off.
 fn evening() -> Context {
     Context {
         work_mode: false,
-        day_type: Some(DayType::Evening),
+        day_type: Some(DayType::Workday),
         local_time: time("21:30"),
-        work_ended: false,
+        work_ended: true,
     }
 }
 
-/// A WFH day at `at`, workday not yet confirmed as ended.
-fn wfh(at: &str) -> Context {
+/// A workday at `at`, not ended yet.
+fn workday(at: &str) -> Context {
     Context {
         work_mode: false,
-        day_type: Some(DayType::Wfh),
+        day_type: Some(DayType::Workday),
         local_time: time(at),
         work_ended: false,
     }
@@ -250,56 +250,56 @@ fn video_fallback_is_uncategorized_when_the_config_has_no_entertainment() {
     assert_state(&got, ActivityState::IdleCounted, UNCATEGORIZED);
 }
 
-// --- Idle on WFH days -----------------------------------------------------------------------
+// --- Idle on workdays -----------------------------------------------------------------------
 
 #[test]
-fn wfh_idle_before_work_start_is_away() {
+fn workday_idle_before_work_start_is_away() {
     let config = config();
-    let got = evaluate(&idle(vscode(), 10), &wfh("10:59"), &config);
+    let got = evaluate(&idle(vscode(), 10), &workday("10:59"), &config);
     assert_state(&got, ActivityState::Away, AWAY);
 }
 
 #[test]
-fn wfh_idle_from_work_start_is_work() {
+fn workday_idle_from_work_start_is_work() {
     let config = config();
-    let got = evaluate(&idle(vscode(), 10), &wfh("11:00"), &config);
+    let got = evaluate(&idle(vscode(), 10), &workday("11:00"), &config);
     assert_state(&got, ActivityState::IdleCounted, WORK);
     assert_eq!(got.rule, None);
     assert_eq!(got.since, Some(AT - 10 * 60));
 }
 
 #[test]
-fn wfh_idle_after_the_workday_ended_is_away() {
+fn idle_after_the_workday_ended_is_away() {
     let config = config();
     let context = Context {
         work_ended: true,
-        ..wfh("18:30")
+        ..workday("18:30")
     };
     let got = evaluate(&idle(vscode(), 10), &context, &config);
     assert_state(&got, ActivityState::Away, AWAY);
 }
 
 #[test]
-fn wfh_idle_after_midnight_is_work_until_the_workday_is_ended() {
+fn workday_idle_after_midnight_is_work_until_the_workday_is_ended() {
     let config = config();
     // 02:00 belongs to the same logical day as the 11:00 start.
-    let got = evaluate(&idle(vscode(), 10), &wfh("02:00"), &config);
+    let got = evaluate(&idle(vscode(), 10), &workday("02:00"), &config);
     assert_state(&got, ActivityState::IdleCounted, WORK);
 }
 
 #[test]
-fn wfh_active_during_work_hours_uses_the_classifier() {
+fn workday_active_during_work_hours_uses_the_classifier() {
     let config = config();
-    let got = evaluate(&vscode(), &wfh("15:00"), &config);
+    let got = evaluate(&vscode(), &workday("15:00"), &config);
     assert_state(&got, ActivityState::Active, "Projects");
 }
 
 #[test]
-fn wfh_idle_with_a_full_screen_game_keeps_the_game() {
+fn workday_idle_with_a_full_screen_game_keeps_the_game() {
     let config = config();
     let mut s = idle(sample(None, Some("Genshin Impact")), 10);
     s.fullscreen = true;
-    let got = evaluate(&s, &wfh("15:00"), &config);
+    let got = evaluate(&s, &workday("15:00"), &config);
     assert_state(&got, ActivityState::IdleCounted, "Games");
 }
 
@@ -328,22 +328,22 @@ fn locked_beats_full_screen_and_video() {
 }
 
 #[test]
-fn locked_during_wfh_work_hours_is_work() {
+fn locked_during_work_hours_is_work() {
     let config = config();
     let mut s = vscode();
     s.locked = true;
-    let got = evaluate(&s, &wfh("15:00"), &config);
+    let got = evaluate(&s, &workday("15:00"), &config);
     assert_state(&got, ActivityState::IdleCounted, WORK);
 }
 
 #[test]
-fn locked_after_the_wfh_workday_ended_is_away() {
+fn locked_after_the_workday_ended_is_away() {
     let config = config();
     let mut s = vscode();
     s.locked = true;
     let context = Context {
         work_ended: true,
-        ..wfh("19:00")
+        ..workday("19:00")
     };
     let got = evaluate(&s, &context, &config);
     assert_state(&got, ActivityState::Away, AWAY);

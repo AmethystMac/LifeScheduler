@@ -5,32 +5,43 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 use chrono::{NaiveDate, TimeZone};
 use eframe::egui;
-use lifescheduler_core::day::{DayType, suggest_day_type};
+use lifescheduler_core::day::{DayType, is_evening, suggest_day_type};
 use lifescheduler_core::time::{ClockTime, local_clock_time, logical_date};
-use lifescheduler_storage::{Command, CommandOutcome, Db, send_command};
-use tracing::{error, info, warn};
+use lifescheduler_storage::{Command, Db};
+use tracing::warn;
 
+use super::category_order::CategoryOrder;
+use super::request::{Request, Words};
 use super::today::day_type_name;
+use super::{SECTION_GAP, opened};
 
-const DAY_TYPES: [DayType; 4] = [
-    DayType::Wfh,
-    DayType::Evening,
-    DayType::Weekend,
-    DayType::DayOff,
-];
-/// The tray app answers within about a second. After this many, it is probably not running.
-const SLOW_AFTER: u64 = 5;
-/// Space between the parts of the page, in points.
-const SECTION_GAP: f32 = 12.0;
-const ARROW_BUTTON: egui::Vec2 = egui::vec2(22.0, 16.0);
-const ARROW: egui::Vec2 = egui::vec2(9.0, 6.0);
+const WORDS: Words = Words {
+    waiting: "Starting…",
+    slow: "LifeScheduler isn't running in the tray. Your day starts as soon as you open it.",
+    failed: "The day was not started",
+};
 
-/// A start that was sent to the tray app and not answered yet.
-#[derive(Debug, Clone, Copy)]
-struct Sent {
-    id: i64,
-    at: i64,
-    slow: bool,
+/// A kind of day the user can start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Choice {
+    day_type: DayType,
+    /// For a workday: the evening begins right away.
+    work_done: bool,
+}
+
+impl Choice {
+    /// The evening of a workday, for example after a day at the office.
+    const WORK_DONE: Self = Self {
+        day_type: DayType::Workday,
+        work_done: true,
+    };
+
+    const fn new(day_type: DayType) -> Self {
+        Self {
+            day_type,
+            work_done: false,
+        }
+    }
 }
 
 /// The content of the page and what the user has chosen on it.
@@ -40,38 +51,46 @@ pub struct StartDayView<Tz> {
     db: Option<Db>,
     tz: Tz,
     boundary: ClockTime,
+    /// From this time on, nobody is still working.
+    work_end_latest: ClockTime,
     /// The day the choices are for.
     date: Option<NaiveDate>,
     started: bool,
-    suggested: Option<DayType>,
+    /// What can be chosen at this time of the day.
+    choices: Vec<Choice>,
+    suggested: Option<Choice>,
     /// What the user chose instead of leaving it to the suggestion.
-    picked: Option<DayType>,
-    config_order: Vec<String>,
-    order: Vec<String>,
-    sent: Option<Sent>,
-    /// Why the last start didn't work.
-    problem: Option<String>,
+    picked: Option<Choice>,
+    order: CategoryOrder,
+    request: Request,
     /// Why the day can't be read.
     read_problem: Option<String>,
 }
 
 impl<Tz: TimeZone> StartDayView<Tz> {
-    /// Starts the days in `db_file`, which change at `boundary` local time. `config_order` lists
-    /// the categories to put in order, highest priority first.
-    pub fn new(db_file: PathBuf, tz: Tz, boundary: ClockTime, config_order: Vec<String>) -> Self {
+    /// Starts the days in `db_file`, which change at `boundary` local time. Workdays end at
+    /// `work_end_latest` at the latest. `config_order` lists the categories to put in order,
+    /// highest priority first.
+    pub fn new(
+        db_file: PathBuf,
+        tz: Tz,
+        boundary: ClockTime,
+        work_end_latest: ClockTime,
+        config_order: Vec<String>,
+    ) -> Self {
         Self {
             db_file,
             db: None,
             tz,
             boundary,
+            work_end_latest,
             date: None,
             started: false,
+            choices: Vec::new(),
             suggested: None,
             picked: None,
-            order: config_order.clone(),
-            config_order,
-            sent: None,
-            problem: None,
+            order: CategoryOrder::new(config_order),
+            request: Request::new(WORDS),
             read_problem: None,
         }
     }
@@ -83,7 +102,7 @@ impl<Tz: TimeZone> StartDayView<Tz> {
 
     /// Whether the tray app should answer any moment, so that it is worth refreshing often.
     pub fn is_answer_due(&self) -> bool {
-        self.sent.is_some_and(|sent| !sent.slow)
+        self.request.is_answer_due()
     }
 
     /// Reads the day again and what has become of a start that was sent. A new day forgets what the
@@ -108,69 +127,53 @@ impl<Tz: TimeZone> StartDayView<Tz> {
             self.date = Some(date);
             self.started = false;
             self.picked = None;
-            self.order.clone_from(&self.config_order);
-            self.problem = None;
+            self.order.reset();
+            self.request.forget_problem();
         }
-        self.suggested = Some(suggest_day_type(date, local_time, self.boundary));
+        self.offer(date, local_time);
 
-        let db = match &mut self.db {
-            Some(db) => db,
-            closed => {
-                let db = Db::open_read_only(&self.db_file)
-                    .with_context(|| format!("opening {}", self.db_file.display()))?;
-                closed.insert(db)
-            }
-        };
-        if let Some(sent) = &mut self.sent {
-            let outcome = db.command_outcome(sent.id).context("reading the answer")?;
-            match outcome {
-                CommandOutcome::Pending => sent.slow = now.abs_diff(sent.at) >= SLOW_AFTER,
-                CommandOutcome::Done => self.sent = None,
-                CommandOutcome::Failed(reason) => {
-                    self.sent = None;
-                    self.problem = Some(format!("The day was not started: {reason}"));
-                }
-            }
-        }
+        let db = opened(&mut self.db, &self.db_file)?;
+        self.request.refresh(db, now)?;
         self.started = db.day_on(date).context("reading the day")?.is_some();
         Ok(())
     }
 
-    /// Asks the tray app to start the day as chosen.
-    fn start(&mut self, day_type: DayType, now: i64) {
-        let command = Command::StartDay {
-            day_type,
-            // An unchanged order is left to the config, so that later changes there still count.
-            priority: (self.order != self.config_order).then(|| self.order.clone()),
-        };
-        self.problem = None;
-        let sent = send_command(&self.db_file, now, &command)
-            .with_context(|| format!("writing to {}", self.db_file.display()));
-        match sent {
-            Ok(id) => {
-                info!(?command, "asked the tray app to start the day");
-                self.sent = Some(Sent {
-                    id,
-                    at: now,
-                    slow: false,
-                });
-            }
-            Err(e) => {
-                error!("could not send the start of the day: {e:#}");
-                self.problem = Some(format!("The day was not started: {e:#}"));
-            }
+    /// Finds out what can be chosen at `local_time` and what is the most likely.
+    fn offer(&mut self, date: NaiveDate, local_time: ClockTime) {
+        let is_evening = is_evening(local_time, self.boundary);
+        let is_late = local_time.minutes_into_day(self.boundary)
+            >= self.work_end_latest.minutes_into_day(self.boundary);
+        let mut workdays = vec![Choice::new(DayType::Workday)];
+        if is_evening {
+            workdays.insert(0, Choice::WORK_DONE);
+            workdays.truncate(if is_late { 1 } else { 2 });
         }
+        let day_type = suggest_day_type(date);
+        self.suggested = match day_type {
+            DayType::Workday => workdays.first().copied(),
+            _ => Some(Choice::new(day_type)),
+        };
+        self.choices = workdays;
+        self.choices
+            .extend([DayType::Weekend, DayType::DayOff].map(Choice::new));
     }
 
-    /// What the user should know right now, if anything.
-    fn message(&self) -> Option<&str> {
-        match self.sent {
-            Some(Sent { slow: false, .. }) => Some("Starting…"),
-            Some(Sent { slow: true, .. }) => Some(
-                "LifeScheduler isn't running in the tray. Your day starts as soon as you open it.",
-            ),
-            None => self.problem.as_deref().or(self.read_problem.as_deref()),
-        }
+    /// What the user has chosen, or else what is suggested.
+    fn selected(&self) -> Option<Choice> {
+        self.picked
+            .filter(|picked| self.choices.contains(picked))
+            .or(self.suggested)
+    }
+
+    /// Asks the tray app to start the day as chosen.
+    fn start(&mut self, choice: Choice, now: i64) {
+        let command = Command::StartDay {
+            day_type: choice.day_type,
+            // An unchanged order is left to the config, so that later changes there still count.
+            priority: self.order.changed(),
+            work_done: choice.work_done,
+        };
+        self.request.send(&self.db_file, now, &command);
     }
 
     /// Draws the page. `now` is the time of a click on it.
@@ -179,90 +182,50 @@ impl<Tz: TimeZone> StartDayView<Tz> {
             .auto_shrink(false)
             .show(ui, |ui| {
                 // What was sent can't be changed any more.
-                ui.add_enabled_ui(self.sent.is_none(), |ui| {
-                    self.draw_day_types(ui);
+                ui.add_enabled_ui(!self.request.is_waiting(), |ui| {
+                    self.draw_choices(ui);
                     if !self.order.is_empty() {
                         ui.add_space(SECTION_GAP);
-                        self.draw_order(ui);
+                        self.order.draw(ui, "What comes first today?");
                     }
                     ui.add_space(SECTION_GAP);
-                    let day_type = self.picked.or(self.suggested);
+                    let selected = self.selected();
                     let button = egui::Button::new("Start day");
-                    if ui.add_enabled(day_type.is_some(), button).clicked()
-                        && let Some(day_type) = day_type
+                    if ui.add_enabled(selected.is_some(), button).clicked()
+                        && let Some(choice) = selected
                     {
-                        self.start(day_type, now);
+                        self.start(choice, now);
                     }
                 });
-                if let Some(message) = self.message() {
+                let message = self.request.message().or(self.read_problem.as_deref());
+                if let Some(message) = message {
                     ui.label(message);
                 }
             });
     }
 
-    fn draw_day_types(&mut self, ui: &mut egui::Ui) {
+    fn draw_choices(&mut self, ui: &mut egui::Ui) {
         ui.strong("What kind of day is it?");
-        let selected = self.picked.or(self.suggested);
-        for day_type in DAY_TYPES {
+        let selected = self.selected();
+        for &choice in &self.choices {
             if ui
-                .radio(selected == Some(day_type), day_type_name(day_type))
+                .radio(selected == Some(choice), self.name(choice))
                 .clicked()
             {
-                self.picked = Some(day_type);
+                self.picked = Some(choice);
             }
         }
     }
 
-    fn draw_order(&mut self, ui: &mut egui::Ui) {
-        ui.strong("What comes first today?");
-        let last = self.order.len() - 1;
-        let mut swap = None;
-        for (row, category) in self.order.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if arrow_button(ui, row > 0, Direction::Up) {
-                    swap = Some((row, row - 1));
-                }
-                if arrow_button(ui, row < last, Direction::Down) {
-                    swap = Some((row, row + 1));
-                }
-                ui.label(category);
-            });
-        }
-        if let Some((a, b)) = swap {
-            self.order.swap(a, b);
-        }
-        let changed = self.order != self.config_order;
-        if ui
-            .add_enabled(changed, egui::Button::new("Reset order"))
-            .clicked()
-        {
-            self.order.clone_from(&self.config_order);
+    fn name(&self, choice: Choice) -> &'static str {
+        match choice.day_type {
+            DayType::Workday if choice.work_done => "Workday, work is done",
+            DayType::Workday if self.choices.contains(&Choice::WORK_DONE) => {
+                "Workday, still working"
+            }
+            day_type => day_type_name(day_type),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum Direction {
-    Up,
-    Down,
-}
-
-/// A small button with an arrow. Returns whether it was clicked. The arrow is drawn, because the
-/// fonts that come with the toolkit don't have one.
-fn arrow_button(ui: &mut egui::Ui, enabled: bool, direction: Direction) -> bool {
-    let (rotation, hint) = match direction {
-        Direction::Up => (std::f32::consts::PI, "Move up"),
-        Direction::Down => (0.0, "Move down"),
-    };
-    ui.add_enabled_ui(enabled, |ui| {
-        let button = ui.add(egui::Button::new("").min_size(ARROW_BUTTON));
-        let color = ui.style().interact(&button).text_color();
-        let area = egui::Rect::from_center_size(button.rect.center(), ARROW);
-        ui.painter()
-            .add(egui::Shape::rotated_triangle(area, rotation, color));
-        button.on_hover_text(hint).clicked()
-    })
-    .inner
 }
 
 #[cfg(test)]
@@ -271,6 +234,7 @@ mod tests {
     use lifescheduler_storage::StoredDay;
 
     use super::super::drawing;
+    use super::super::request::SLOW_AFTER;
     use super::*;
 
     /// UTC+1.
@@ -314,7 +278,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let order = names(&["Projects", "LeetCode", "English"]);
             let boundary = ClockTime::parse("04:00").unwrap();
-            let view = StartDayView::new(dir.join("data.db"), tz(), boundary, order);
+            let latest = ClockTime::parse("21:00").unwrap();
+            let view = StartDayView::new(dir.join("data.db"), tz(), boundary, latest, order);
             Self {
                 dir,
                 daemon: None,
@@ -351,14 +316,22 @@ mod tests {
             texts
         }
 
-        /// The day type and order that were sent, if exactly one command was.
-        fn sent(&mut self) -> Option<(i64, DayType, Option<Vec<String>>)> {
+        /// The choice and order that were sent, if exactly one command was.
+        fn sent(&mut self) -> Option<(i64, Choice, Option<Vec<String>>)> {
             let pending = self.daemon().pending_commands().unwrap();
             assert!(pending.len() <= 1, "{pending:?}");
             let pending = pending.into_iter().next()?;
             match pending.command.unwrap() {
-                Command::StartDay { day_type, priority } => {
-                    Some((pending.created_at, day_type, priority))
+                Command::StartDay {
+                    day_type,
+                    priority,
+                    work_done,
+                } => {
+                    let choice = Choice {
+                        day_type,
+                        work_done,
+                    };
+                    Some((pending.created_at, choice, priority))
                 }
                 other => panic!("{other:?}"),
             }
@@ -372,6 +345,11 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+
+    const WORKDAY: Choice = Choice::new(DayType::Workday);
+    const WORK_DONE: Choice = Choice::WORK_DONE;
+    const WEEKEND: Choice = Choice::new(DayType::Weekend);
+    const DAY_OFF: Choice = Choice::new(DayType::DayOff);
 
     fn day(day_type: DayType, started_at: i64) -> StoredDay {
         StoredDay {
@@ -388,8 +366,7 @@ mod tests {
         page.view.refresh(at(21, 9, 0));
         let texts = page.texts();
         for expected in [
-            "Working from home",
-            "Evening",
+            "Workday",
             "Weekend",
             "Day off",
             "Projects",
@@ -417,10 +394,11 @@ mod tests {
     #[test]
     fn without_a_choice_the_day_starts_as_suggested_and_follows_the_config() {
         for (test, now, expected) in [
-            ("morning", at(21, 10, 0), DayType::Wfh),
-            ("evening", at(21, 18, 30), DayType::Evening),
-            ("night", at(22, 2, 0), DayType::Evening),
-            ("saturday", at(26, 10, 0), DayType::Weekend),
+            ("morning", at(21, 10, 0), WORKDAY),
+            ("evening", at(21, 18, 30), WORK_DONE),
+            ("night", at(22, 2, 0), WORK_DONE),
+            ("late", at(21, 21, 30), WORK_DONE),
+            ("saturday", at(26, 10, 0), WEEKEND),
         ] {
             let mut page = Page::new(test);
             page.view.refresh(now);
@@ -430,19 +408,68 @@ mod tests {
     }
 
     #[test]
+    fn from_18_00_until_the_latest_end_of_work_a_workday_may_still_be_going_on() {
+        const PLAIN: [&str; 3] = ["Workday", "Weekend", "Day off"];
+        const EVENING: [&str; 4] = [
+            "Workday, work is done",
+            "Workday, still working",
+            "Weekend",
+            "Day off",
+        ];
+        const LATE: [&str; 3] = ["Workday, work is done", "Weekend", "Day off"];
+        let mut page = Page::new("choices");
+        for (now, expected) in [
+            (at(21, 9, 0), &PLAIN[..]),
+            (at(21, 17, 59), &PLAIN),
+            (at(21, 18, 0), &EVENING),
+            (at(21, 20, 59), &EVENING),
+            (at(21, 21, 0), &LATE),
+            (at(22, 1, 0), &LATE),
+            (at(22, 4, 0), &PLAIN),
+            (at(26, 19, 0), &EVENING),
+        ] {
+            page.view.refresh(now);
+            let mut texts = page.texts();
+            texts.retain(|text| EVENING.contains(&text.as_str()) || text == "Workday");
+            assert_eq!(texts, expected, "{now}");
+        }
+    }
+
+    #[test]
+    fn a_workday_in_the_evening_can_still_be_going_on() {
+        let mut page = Page::new("still-working");
+        let now = at(21, 18, 30);
+        page.view.refresh(now);
+        page.click("Workday, still working", 0, now);
+        page.start(now);
+        assert_eq!(page.sent(), Some((now, WORKDAY, None)));
+    }
+
+    #[test]
+    fn a_workday_chosen_before_18_00_is_still_going_on_after_it_but_not_forever() {
+        let mut page = Page::new("chosen-early");
+        page.view.refresh(at(21, 17, 59));
+        page.click("Workday", 0, at(21, 17, 59));
+        page.view.refresh(at(21, 18, 0));
+        assert_eq!(page.view.selected(), Some(WORKDAY));
+        page.view.refresh(at(21, 21, 0));
+        assert_eq!(page.view.selected(), Some(WORK_DONE));
+    }
+
+    #[test]
     fn the_suggestion_follows_the_clock_until_the_user_chooses() {
         let mut page = Page::new("follows");
         page.view.refresh(at(21, 17, 59));
         page.view.refresh(at(21, 18, 0));
         page.start(at(21, 18, 0));
-        assert_eq!(page.sent().unwrap().1, DayType::Evening);
+        assert_eq!(page.sent().unwrap().1, WORK_DONE);
 
         let mut page = Page::new("chosen");
         page.view.refresh(at(21, 17, 59));
         page.click("Day off", 0, at(21, 17, 59));
         page.view.refresh(at(21, 18, 0));
         page.start(at(21, 18, 0));
-        assert_eq!(page.sent().unwrap().1, DayType::DayOff);
+        assert_eq!(page.sent().unwrap().1, DAY_OFF);
     }
 
     #[test]
@@ -461,7 +488,7 @@ mod tests {
         }
         page.start(now);
         let order = names(&["LeetCode", "English", "Projects"]);
-        assert_eq!(page.sent(), Some((now, DayType::Wfh, Some(order))));
+        assert_eq!(page.sent(), Some((now, WORKDAY, Some(order))));
     }
 
     #[test]
@@ -518,7 +545,7 @@ mod tests {
         page.view.refresh(now + 1);
         assert!(page.shows("the disk is full"));
         page.start(now + 2);
-        assert_eq!(page.sent(), Some((now + 2, DayType::Weekend, None)));
+        assert_eq!(page.sent(), Some((now + 2, WEEKEND, None)));
         assert!(!page.shows("the disk is full"));
     }
 
@@ -558,7 +585,7 @@ mod tests {
         page.view.refresh(next);
         assert!(!page.view.is_started());
         page.start(next);
-        assert_eq!(page.sent(), Some((next, DayType::Weekend, None)));
+        assert_eq!(page.sent(), Some((next, WEEKEND, None)));
     }
 
     #[test]
@@ -576,12 +603,11 @@ mod tests {
     #[test]
     fn without_categories_only_the_day_type_is_asked_for() {
         let mut page = Page::new("no-categories");
-        page.view.order.clear();
-        page.view.config_order.clear();
+        page.view.order = CategoryOrder::new(Vec::new());
         let now = at(26, 9, 0);
         page.view.refresh(now);
         assert!(!page.shows("Reset order"));
         page.start(now);
-        assert_eq!(page.sent(), Some((now, DayType::Weekend, None)));
+        assert_eq!(page.sent(), Some((now, WEEKEND, None)));
     }
 }

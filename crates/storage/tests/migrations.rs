@@ -46,7 +46,7 @@ fn temp_dir(test: &str) -> PathBuf {
 fn migration_creates_every_table_and_sets_the_version() {
     let db = Db::open_in_memory().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 3);
+    assert_eq!(db.schema_version().unwrap(), 4);
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn migrating_twice_changes_nothing() {
         .unwrap();
     db.migrate().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 3);
+    assert_eq!(db.schema_version().unwrap(), 4);
     let rows: i64 = db
         .connection()
         .query_row("SELECT COUNT(*) FROM system_event", [], |r| r.get(0))
@@ -80,7 +80,7 @@ fn version_1_database_is_upgraded_and_keeps_its_rows() {
         raw.execute(INSERT_SPAN, []).unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 3);
+    assert_eq!(db.schema_version().unwrap(), 4);
     let rows: i64 = db
         .connection()
         .query_row("SELECT COUNT(*) FROM span", [], |r| r.get(0))
@@ -115,13 +115,63 @@ fn a_focus_from_version_2_becomes_the_first_of_the_priority() {
     assert_eq!(
         day(21),
         StoredDay {
-            day_type: DayType::Wfh,
+            day_type: DayType::Workday,
             priority: Some(vec!["Say \"hi\"".to_owned()]),
             started_at: 100,
             work_ended_at: Some(200),
         }
     );
     assert_eq!(day(22).priority, None);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn days_at_home_and_evenings_from_version_3_become_workdays() {
+    let dir = temp_dir("workday");
+    let path = dir.join("data.db");
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        for sql in [
+            include_str!("../src/sql/0001_init.sql"),
+            include_str!("../src/sql/0002_span_start_unique.sql"),
+            include_str!("../src/sql/0003_day_priority.sql"),
+            r#"INSERT INTO day (logical_date, day_type, priority, started_at, work_ended_at)
+               VALUES ('2026-12-21', 'wfh', '["LeetCode"]', 100, NULL),
+                      ('2026-12-22', 'wfh', NULL, 200, 250),
+                      ('2026-12-23', 'evening', '["Hindi"]', 300, NULL),
+                      ('2026-12-25', 'day_off', NULL, 400, NULL),
+                      ('2026-12-26', 'weekend', '["English"]', 500, NULL);"#,
+        ] {
+            raw.execute_batch(sql).unwrap();
+        }
+        raw.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let db = Db::open(&path).unwrap();
+    for (day, day_type, first, started_at, work_ended_at) in [
+        (21, DayType::Workday, Some("LeetCode"), 100, None),
+        (22, DayType::Workday, None, 200, Some(250)),
+        // The work of an evening was over before it began.
+        (23, DayType::Workday, Some("Hindi"), 300, Some(300)),
+        (25, DayType::DayOff, None, 400, None),
+        (26, DayType::Weekend, Some("English"), 500, None),
+    ] {
+        let date = NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        assert_eq!(
+            db.day_on(date).unwrap(),
+            Some(StoredDay {
+                day_type,
+                priority: first.map(|name| vec![name.to_owned()]),
+                started_at,
+                work_ended_at,
+            })
+        );
+    }
+    let old_type = db.connection().execute(
+        "INSERT INTO day (logical_date, day_type, started_at) VALUES ('2026-12-28', 'wfh', 1)",
+        [],
+    );
+    assert!(old_type.is_err(), "CHECK constraint on day.day_type");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -163,7 +213,7 @@ fn file_database_uses_wal_and_survives_reopening() {
         assert_eq!(mode.to_lowercase(), "wal");
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 3);
+    assert_eq!(db.schema_version().unwrap(), 4);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

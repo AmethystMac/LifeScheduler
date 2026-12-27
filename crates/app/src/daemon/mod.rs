@@ -68,13 +68,16 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
     let probe = WindowsProbe::default();
     // The engine knows what the menu should show, but only this thread can change the menu.
     let needs_start = Arc::new(AtomicBool::new(false));
+    let workday_running = Arc::new(AtomicBool::new(false));
     let work_mode = Arc::new(AtomicBool::new(false));
     let engine = Engine::start(db, loaded.config, probe, notifier.clone(), Local, now())?
         .on_status({
             let needs_start = Arc::clone(&needs_start);
+            let workday_running = Arc::clone(&workday_running);
             let work_mode = Arc::clone(&work_mode);
             move |status| {
                 needs_start.store(status.needs_start, Ordering::Relaxed);
+                workday_running.store(status.workday_running, Ordering::Relaxed);
                 work_mode.store(status.work_mode, Ordering::Relaxed);
                 if let Err(e) = main_loop.wake() {
                     warn!("the tray menu may be out of date: {e}");
@@ -88,6 +91,9 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
         if let Err(e) = tray.offer_start_day(needs_start.load(Ordering::Relaxed)) {
             warn!("{e:#}");
         }
+        if let Err(e) = tray.offer_end_workday(workday_running.load(Ordering::Relaxed)) {
+            warn!("{e:#}");
+        }
         let work_mode = work_mode.load(Ordering::Relaxed);
         tray.show_work_mode(work_mode);
         while let Some(choice) = tray.next_choice() {
@@ -96,6 +102,7 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
                 TrayChoice::OpenWindow => open_window(None),
                 TrayChoice::OpenToday => open_window(Some(Page::Today)),
                 TrayChoice::StartDay => open_window(Some(Page::StartDay)),
+                TrayChoice::EndWorkday => open_window(Some(Page::EndWorkday)),
                 // The opposite of what the menu showed, so clicking twice in a hurry is harmless.
                 TrayChoice::WorkMode => engine.set_work_mode(now(), !work_mode),
                 TrayChoice::ReloadConfig => reload(&paths.config_file, &engine, &tray, &notifier),
@@ -219,6 +226,7 @@ fn create_notifier(paths: &AppPaths) -> WindowsNotifier {
         match action {
             ClickAction::OpenConfigFile => open_config_file(&config_file),
             ClickAction::OpenStartDay => open_window(Some(Page::StartDay)),
+            ClickAction::OpenEndWorkday => open_window(Some(Page::EndWorkday)),
             ClickAction::OpenToday => open_window(Some(Page::Today)),
         }
     })

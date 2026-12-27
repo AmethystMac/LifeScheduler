@@ -182,6 +182,33 @@ fn hhmm_without_leading_zero_is_rejected() {
 }
 
 #[test]
+fn the_workday_ends_at_21_00_unless_the_config_says_otherwise() {
+    // BASE is like a config file from before there was such a setting.
+    let latest = |text: &str| {
+        let config = Config::from_toml_str(text).unwrap();
+        config.wfh.work_end_latest.to_string()
+    };
+    assert_eq!(latest(BASE), "21:00");
+    assert_eq!(latest(DEFAULT_CONFIG_TOML), "21:00");
+    let with = |time: &str| {
+        let line = format!("[wfh]\nwork_end_latest = \"{time}\"");
+        replace_once(BASE, "[wfh]", &line)
+    };
+    assert_eq!(latest(&with("22:30")), "22:30");
+    let text = with("24:30");
+    let (line, message) = single_problem(&text);
+    assert_eq!(line, Some(line_of(&text, "24:30")));
+    assert!(message.contains("24:30"), "{message}");
+}
+
+#[test]
+fn by_default_the_end_of_the_workday_is_asked_for_every_hour_from_18_00() {
+    let wfh = Config::built_in().wfh;
+    assert_eq!(wfh.work_end_prompt.to_string(), "18:00");
+    assert_eq!(wfh.work_end_reprompt_minutes, 60);
+}
+
+#[test]
 fn overlapping_template_entries_report_the_later_entry() {
     let text = replace_once(
         BASE,

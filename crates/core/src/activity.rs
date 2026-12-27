@@ -3,9 +3,9 @@
 //! The checks run in this order:
 //! 1. Work Mode on → Work, whatever the PC shows (even a locked screen during a meeting held on
 //!    another machine).
-//! 2. Locked → Away, or Work during WFH working hours.
+//! 2. Locked → Away, or Work during working hours.
 //! 3. Idle past the threshold → the window's rule when something is full-screen or a video is
-//!    playing (controller play and watching don't register as input); Work during WFH working
+//!    playing (controller play and watching don't register as input); Work during working
 //!    hours; otherwise Away.
 //! 4. Otherwise → the window's rule.
 
@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::day::DayType;
 use crate::time::ClockTime;
 
-/// Built-in category for Work Mode and WFH working hours.
+/// Built-in category for Work Mode and working hours.
 pub const WORK: &str = "Work";
 /// Built-in category for time away from the PC.
 pub const AWAY: &str = "Away";
@@ -50,7 +50,7 @@ pub struct Context {
     pub day_type: Option<DayType>,
     /// Local wall-clock time of the sample.
     pub local_time: ClockTime,
-    /// On a WFH day: the user has confirmed the workday is over.
+    /// On a workday: work is over.
     pub work_ended: bool,
 }
 
@@ -59,7 +59,7 @@ pub struct Context {
 pub enum ActivityState {
     /// Someone is using the PC.
     Active,
-    /// No input, but the time still counts (full-screen, video, WFH working hours).
+    /// No input, but the time still counts (full-screen, video, working hours).
     IdleCounted,
     Away,
     WorkMode,
@@ -92,7 +92,7 @@ pub fn evaluate<'c>(sample: &Sample, context: &Context, config: &'c Config) -> A
     }
 
     let since = Some(last_input(sample));
-    let work_hours = in_wfh_work_hours(context, config);
+    let work_hours = in_work_hours(context, config);
     let idle_activity = |state, category| Activity {
         state,
         category,
@@ -147,11 +147,11 @@ fn last_input(sample: &Sample) -> i64 {
     sample.at.saturating_sub(idle)
 }
 
-/// WFH days count idle time as work from the work start until the user ends the workday, even
+/// Workdays count idle time as work from the work start until the user ends the workday, even
 /// past midnight: the logical day only ends at the day boundary.
-fn in_wfh_work_hours(context: &Context, config: &Config) -> bool {
+fn in_work_hours(context: &Context, config: &Config) -> bool {
     let boundary = config.settings.day_boundary;
-    context.day_type == Some(DayType::Wfh)
+    context.day_type == Some(DayType::Workday)
         && !context.work_ended
         && context.local_time.minutes_into_day(boundary)
             >= config.wfh.work_start.minutes_into_day(boundary)

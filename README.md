@@ -6,7 +6,8 @@ you start it. It never touches the network.
 
 > Status: early. The app tracks your activity in the background and saves it to the database.
 > You can start the day and choose what comes first, and a plain window shows today's time per
-> category. Work Mode counts all time as Work while you are in a meeting on another computer.
+> category. In the evening the app asks whether your workday has ended. Work Mode counts all time as
+> Work while you are in a meeting on another computer.
 > Planning is not built yet, so the chosen order is only saved for now.
 
 ## Requirements
@@ -29,6 +30,7 @@ cargo run                        # start the tray app and track until you choose
 cargo run -- --ui                # show the window without the tray app, as it was last time
 cargo run -- --ui today          # the same, on the Today page
 cargo run -- --ui start-day      # the same, on the Start day page
+cargo run -- --ui end-workday    # the same, on the End workday page
 cargo run -- --probe             # log what the activity probes see, every 2 s
 ```
 
@@ -64,15 +66,32 @@ When you log in, unlock the PC or wake it up and the day isn't started yet, a no
 "Ready to start your day?". Click it, or choose *Start day…* in the tray menu, to open the Start day
 page:
 
-1. Pick the kind of day: working from home, evening, weekend or day off. The likely one is already
-   selected.
+1. Pick the kind of day: workday, weekend or day off. The likely one is already selected. A workday
+   is the same at home and in the office. From 18:00 on, you also choose whether work is already done,
+   for example when you come home from the office, or whether you are still working.
 2. If you like, change the order of your categories for today with the arrows. Otherwise the order in
    `config.toml` counts.
 3. Click *Start day*.
 
 If you ignore the notification, tracking goes on as usual and you are asked again at the next unlock.
-A day runs from `day_boundary` (04:00) to the same time the next morning. On a day working from home,
-time without input counts as Work from `work_start` (11:00) on.
+A day runs from `day_boundary` (04:00) to the same time the next morning.
+
+## Ending the workday
+
+On a workday, time without input counts as Work from `work_start` (11:00) until the workday ends.
+What you do on this PC in the meantime counts for its own category.
+
+From `work_end_prompt` (18:00) on, a notification asks "Has your workday ended?" every hour. Click it,
+or choose *End workday…* in the tray menu at any time, to open the End workday page. It shows what you
+have done today and lets you change the order of your categories for the evening. The workday ends when
+you click *End workday* there.
+
+- If you don't end it, it ends by itself at `work_end_latest` (21:00), also if the PC is off or asleep
+  by then. For a later meeting, use Work Mode.
+- `work_end_reprompt_minutes` sets how often the question comes; 0 means only once.
+- While the PC is locked or Work Mode is on, the question waits.
+
+These settings are in the `[wfh]` section of `config.toml`.
 
 ## Work Mode
 
@@ -94,6 +113,7 @@ Right-click the icon for the menu:
 |---|---|
 | *Open Today* | Opens the window on the Today page: the date, whether the day has been started and the time per category so far, updated every 2 seconds. |
 | *Start day…* | Opens the window on the Start day page. Only there until the day is started. |
+| *End workday…* | Opens the window on the End workday page. Only there while a workday is going on. |
 | *Work Mode* | Turns Work Mode on or off. The check mark shows whether it is on. |
 | *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using and a notification shows the first problem; click it to open the file. The icon's tooltip shows the problem too, and the log lists them all. |
 | *Open config file* | Opens `config.toml` in Notepad. |

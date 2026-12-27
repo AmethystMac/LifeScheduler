@@ -112,6 +112,23 @@ pub fn logical_day_start<Tz: TimeZone>(
     to_utc(local, tz.offset_from_utc_datetime(&day_before).fix())
 }
 
+/// The moment the local clock shows `time` during the logical day `date`, in UTC Unix seconds.
+/// Times before `boundary` are the ones after midnight. Around a clock change, the same holds as
+/// for [`logical_day_start`].
+pub fn moment_in_day<Tz: TimeZone>(
+    date: NaiveDate,
+    time: ClockTime,
+    tz: &Tz,
+    boundary: ClockTime,
+) -> Option<i64> {
+    let date = if time < boundary {
+        date.succ_opt()?
+    } else {
+        date
+    };
+    logical_day_start(date, tz, time)
+}
+
 fn to_utc(local: NaiveDateTime, offset: FixedOffset) -> Option<i64> {
     Some(local.checked_sub_offset(offset)?.and_utc().timestamp())
 }

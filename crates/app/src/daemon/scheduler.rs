@@ -10,6 +10,13 @@ pub fn reminder_is_due(start: i64, every_minutes: u32, last: i64, now: i64) -> b
     interval_at(now) > interval_at(last)
 }
 
+/// Whether a question that comes at `first` and then every `every_minutes` is due at `now`, if it
+/// was last asked at `last`, which may be before `first`. Ones that were missed count as one. Zero
+/// minutes means that it comes only once. Times are UTC Unix seconds.
+pub fn question_is_due(first: i64, every_minutes: u32, last: i64, now: i64) -> bool {
+    now >= first && (last < first || reminder_is_due(first, every_minutes, last, now))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,6 +69,34 @@ mod tests {
     #[test]
     fn zero_minutes_means_no_reminders() {
         assert!(reminders(0, 185).is_empty());
+    }
+
+    #[test]
+    fn a_question_comes_first_at_its_time_and_then_after_every_interval() {
+        let mut last = START - 7 * 60 * MINUTE;
+        let mut asked = Vec::new();
+        for now in (START - 90 * MINUTE..=START + 130 * MINUTE).step_by(2) {
+            if question_is_due(START, 60, last, now) {
+                last = now;
+                asked.push((now - START) / MINUTE);
+            }
+        }
+        assert_eq!(asked, [0, 60, 120]);
+    }
+
+    #[test]
+    fn a_question_that_was_missed_comes_once_and_then_on_the_interval_again() {
+        let early = START - 1;
+        let late = START + 100 * MINUTE;
+        assert!(question_is_due(START, 60, early, late));
+        assert!(!question_is_due(START, 60, late, START + 119 * MINUTE));
+        assert!(question_is_due(START, 60, late, START + 120 * MINUTE));
+    }
+
+    #[test]
+    fn a_question_every_zero_minutes_comes_only_once() {
+        assert!(question_is_due(START, 0, START - 1, START));
+        assert!(!question_is_due(START, 0, START, START + 500 * MINUTE));
     }
 
     #[test]

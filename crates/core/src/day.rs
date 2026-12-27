@@ -1,38 +1,38 @@
-//! The day being tracked: what kind it is, whether the user has started it and, when working
-//! from home, whether the workday is over.
+//! The day being tracked: what kind it is, whether the user has started it and, on a workday,
+//! whether work is over.
 
 use chrono::{Datelike, NaiveDate, Weekday};
 
 use crate::activity::Context;
 use crate::time::ClockTime;
 
-/// From this time on, a weekday is suggested as an evening after the office instead of WFH.
+/// From this time on, the work of a workday that is only being started now is probably over.
 const EVENING_FROM: &str = "18:00";
 
 /// Chosen by the user when they start the day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DayType {
-    /// Working from home: work from the configured start until the user ends the workday.
-    Wfh,
-    /// A weekday evening after a day at the office.
-    Evening,
+    /// Work, at home or in the office, until the user ends the workday; then the evening.
+    Workday,
     Weekend,
     DayOff,
 }
 
-/// The day type to offer first when the user starts the logical day `date` at `local_time`.
-/// Never `DayOff`: only the user can decide that.
-pub fn suggest_day_type(date: NaiveDate, local_time: ClockTime, boundary: ClockTime) -> DayType {
-    if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-        return DayType::Weekend;
+/// The day type to offer first when the user starts the logical day `date`. Never
+/// `DayOff`: only the user can decide that.
+pub fn suggest_day_type(date: NaiveDate) -> DayType {
+    match date.weekday() {
+        Weekday::Sat | Weekday::Sun => DayType::Weekend,
+        _ => DayType::Workday,
     }
+}
+
+/// Whether a workday that is started at `local_time` has probably ended already, like after a day
+/// at the office.
+pub fn is_evening(local_time: ClockTime, boundary: ClockTime) -> bool {
     let evening_from = ClockTime::parse(EVENING_FROM).expect("the constant is a valid HH:MM");
     // Counted from the boundary, so that the hours after midnight are late, not early.
-    if local_time.minutes_into_day(boundary) < evening_from.minutes_into_day(boundary) {
-        DayType::Wfh
-    } else {
-        DayType::Evening
-    }
+    local_time.minutes_into_day(boundary) >= evening_from.minutes_into_day(boundary)
 }
 
 /// How far the day has got. Times are UTC Unix seconds.
@@ -43,7 +43,7 @@ pub enum Phase {
         day_type: DayType,
         at: i64,
     },
-    /// WFH days only: the user has confirmed that the workday is over.
+    /// Workdays only: work is over and the evening has begun.
     WorkEnded {
         started_at: i64,
         ended_at: i64,
@@ -57,8 +57,8 @@ pub enum DayError {
     AlreadyStarted,
     #[error("the day has not been started yet")]
     NotStarted,
-    #[error("only a day working from home has a workday to end")]
-    NotWfh,
+    #[error("this day is not a workday")]
+    NotWorkday,
     #[error("the workday has already been ended")]
     WorkAlreadyEnded,
 }
@@ -116,13 +116,13 @@ impl DayState {
         Ok(())
     }
 
-    /// Ends the workday of a WFH day at `at`.
+    /// Ends the work of a workday at `at`.
     pub fn end_workday(&mut self, at: i64) -> Result<(), DayError> {
         match self.phase {
             Phase::NotStarted => Err(DayError::NotStarted),
             Phase::WorkEnded { .. } => Err(DayError::WorkAlreadyEnded),
             Phase::Started {
-                day_type: DayType::Wfh,
+                day_type: DayType::Workday,
                 at: started_at,
             } => {
                 self.phase = Phase::WorkEnded {
@@ -131,7 +131,18 @@ impl DayState {
                 };
                 Ok(())
             }
-            Phase::Started { .. } => Err(DayError::NotWfh),
+            Phase::Started { .. } => Err(DayError::NotWorkday),
+        }
+    }
+
+    /// When the workday was started, while it is still going on.
+    pub fn workday_since(&self) -> Option<i64> {
+        match self.phase {
+            Phase::Started {
+                day_type: DayType::Workday,
+                at,
+            } => Some(at),
+            _ => None,
         }
     }
 
@@ -150,7 +161,7 @@ impl DayState {
         let (day_type, work_ended) = match self.phase {
             Phase::NotStarted => (None, false),
             Phase::Started { day_type, .. } => (Some(day_type), false),
-            Phase::WorkEnded { .. } => (Some(DayType::Wfh), true),
+            Phase::WorkEnded { .. } => (Some(DayType::Workday), true),
         };
         Context {
             work_mode: self.work_mode,

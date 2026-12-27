@@ -42,6 +42,8 @@ pub enum TrayChoice {
     OpenToday,
     /// Show the page that starts the day.
     StartDay,
+    /// Show the page that ends the workday.
+    EndWorkday,
     /// Turn Work Mode on, or off if it is on.
     WorkMode,
     ReloadConfig,
@@ -87,6 +89,11 @@ impl Tray {
         self.menu.offer_start_day(offer)
     }
 
+    /// Offers *End workday…* in the menu, or takes it away.
+    pub fn offer_end_workday(&mut self, offer: bool) -> anyhow::Result<()> {
+        self.menu.offer_end_workday(offer)
+    }
+
     /// Puts the check mark at *Work Mode*, or takes it away.
     pub fn show_work_mode(&self, on: bool) {
         self.menu.show_work_mode(on);
@@ -105,15 +112,46 @@ struct TrayMenu {
     menu: Menu,
     choices: Vec<(MenuId, TrayChoice)>,
     /// Only in the menu while there is a day to start.
-    start_day: MenuItem,
-    offers_start_day: bool,
+    start_day: OptionalItem,
+    /// Only in the menu while a workday is going on.
+    end_workday: OptionalItem,
     work_mode: CheckMenuItem,
 }
 
-/// Where *Start day…* goes: right after *Open Today*.
-const START_DAY_POSITION: usize = 1;
-/// Where *Work Mode* goes while *Start day…* isn't there: also after *Open Today*.
+/// Where the next step of the day goes, *Start day…* or *End workday…*: right after *Open Today*.
+const NEXT_STEP_POSITION: usize = 1;
+/// Where *Work Mode* goes while there is no next step: also after *Open Today*.
 const WORK_MODE_POSITION: usize = 1;
+
+/// A menu item for the next step of the day, which isn't always in the menu.
+struct OptionalItem {
+    item: MenuItem,
+    is_offered: bool,
+}
+
+impl OptionalItem {
+    fn new(label: &str) -> Self {
+        Self {
+            item: MenuItem::new(label, true, None),
+            is_offered: false,
+        }
+    }
+
+    /// Puts the item into `menu`, or takes it out.
+    fn offer(&mut self, menu: &Menu, offer: bool) -> anyhow::Result<()> {
+        if offer == self.is_offered {
+            return Ok(());
+        }
+        // Also if it fails, so that it is tried once per change and not after every message.
+        self.is_offered = offer;
+        if offer {
+            menu.insert(&self.item, NEXT_STEP_POSITION)
+        } else {
+            menu.remove(&self.item)
+        }
+        .context("changing the tray menu")
+    }
+}
 
 impl TrayMenu {
     fn new() -> anyhow::Result<Self> {
@@ -134,13 +172,15 @@ impl TrayMenu {
         menu.insert(&work_mode, WORK_MODE_POSITION)
             .context("adding Work Mode to the tray menu")?;
         choices.push((work_mode.id().clone(), TrayChoice::WorkMode));
-        let start_day = MenuItem::new("Start day…", true, None);
-        choices.push((start_day.id().clone(), TrayChoice::StartDay));
+        let start_day = OptionalItem::new("Start day…");
+        choices.push((start_day.item.id().clone(), TrayChoice::StartDay));
+        let end_workday = OptionalItem::new("End workday…");
+        choices.push((end_workday.item.id().clone(), TrayChoice::EndWorkday));
         Ok(Self {
             menu,
             choices,
             start_day,
-            offers_start_day: false,
+            end_workday,
             work_mode,
         })
     }
@@ -154,17 +194,11 @@ impl TrayMenu {
     }
 
     fn offer_start_day(&mut self, offer: bool) -> anyhow::Result<()> {
-        if offer == self.offers_start_day {
-            return Ok(());
-        }
-        // Also if it fails, so that it is tried once per change and not after every message.
-        self.offers_start_day = offer;
-        if offer {
-            self.menu.insert(&self.start_day, START_DAY_POSITION)
-        } else {
-            self.menu.remove(&self.start_day)
-        }
-        .context("changing the tray menu")
+        self.start_day.offer(&self.menu, offer)
+    }
+
+    fn offer_end_workday(&mut self, offer: bool) -> anyhow::Result<()> {
+        self.end_workday.offer(&self.menu, offer)
     }
 }
 
@@ -286,6 +320,41 @@ mod tests {
         assert_eq!(
             next_choice(std::iter::empty(), &mut chosen, &menu.choices),
             Some(TrayChoice::StartDay)
+        );
+    }
+
+    #[test]
+    fn end_workday_is_in_the_menu_only_while_it_is_offered() {
+        let with = |step: Option<&'static str>| {
+            let mut expected = vec!["Open Today"];
+            expected.extend(step);
+            expected.extend(["Work Mode", "Reload config", "Open config file", "Quit"]);
+            expected
+        };
+        let mut menu = TrayMenu::new().unwrap();
+        for (start, end, expected) in [
+            (true, false, with(Some("Start day…"))),
+            (false, true, with(Some("End workday…"))),
+            (false, true, with(Some("End workday…"))),
+            (false, false, with(None)),
+            (false, true, with(Some("End workday…"))),
+            (true, false, with(Some("Start day…"))),
+        ] {
+            menu.offer_start_day(start).unwrap();
+            menu.offer_end_workday(end).unwrap();
+            assert_eq!(labels(&menu), expected);
+        }
+    }
+
+    #[test]
+    fn choosing_end_workday_is_understood() {
+        let mut menu = TrayMenu::new().unwrap();
+        menu.offer_end_workday(true).unwrap();
+        let id = menu.menu.items()[1].id().clone();
+        let mut chosen = [id].into_iter();
+        assert_eq!(
+            next_choice(std::iter::empty(), &mut chosen, &menu.choices),
+            Some(TrayChoice::EndWorkday)
         );
     }
 

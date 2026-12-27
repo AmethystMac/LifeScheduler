@@ -15,7 +15,7 @@ pub struct StoredDay {
     /// config's order.
     pub priority: Option<Vec<String>>,
     pub started_at: i64,
-    /// WFH days only: when the user ended the workday.
+    /// Workdays only: when work was over and the evening began.
     pub work_ended_at: Option<i64>,
 }
 
@@ -36,6 +36,31 @@ impl Db {
             started_at: row.get(2)?,
             work_ended_at: row.get(3)?,
         }))
+    }
+
+    /// Every workday that has not been ended yet, oldest first, and when it was started.
+    pub fn open_workdays(&self) -> Result<Vec<(NaiveDate, i64)>, StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT logical_date, started_at FROM day
+             WHERE day_type = 'workday' AND work_ended_at IS NULL
+             ORDER BY logical_date",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut open = Vec::new();
+        while let Some(row) = rows.next()? {
+            open.push((date_from_text(row.get(0)?)?, row.get(1)?));
+        }
+        Ok(open)
+    }
+
+    /// Ends the workday with this logical date at `at`, unless it already has an end.
+    pub fn end_workday(&mut self, date: NaiveDate, at: i64) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE day SET work_ended_at = ?2
+             WHERE logical_date = ?1 AND day_type = 'workday' AND work_ended_at IS NULL",
+            params![date.to_string(), at],
+        )?;
+        Ok(())
     }
 }
 
@@ -64,6 +89,13 @@ pub(crate) fn save_day(
     Ok(())
 }
 
+fn date_from_text(text: String) -> Result<NaiveDate, StorageError> {
+    text.parse().map_err(|_| StorageError::UnreadableValue {
+        column: "logical_date",
+        value: text,
+    })
+}
+
 fn priority_from_text(text: Option<String>) -> Result<Option<Vec<String>>, StorageError> {
     let Some(text) = text else {
         return Ok(None);
@@ -79,8 +111,7 @@ fn priority_from_text(text: Option<String>) -> Result<Option<Vec<String>>, Stora
 
 pub(crate) fn day_type_to_text(day_type: DayType) -> &'static str {
     match day_type {
-        DayType::Wfh => "wfh",
-        DayType::Evening => "evening",
+        DayType::Workday => "workday",
         DayType::Weekend => "weekend",
         DayType::DayOff => "day_off",
     }
@@ -88,8 +119,7 @@ pub(crate) fn day_type_to_text(day_type: DayType) -> &'static str {
 
 pub(crate) fn day_type_from_text(text: String) -> Result<DayType, StorageError> {
     match text.as_str() {
-        "wfh" => Ok(DayType::Wfh),
-        "evening" => Ok(DayType::Evening),
+        "workday" => Ok(DayType::Workday),
         "weekend" => Ok(DayType::Weekend),
         "day_off" => Ok(DayType::DayOff),
         _ => Err(StorageError::UnreadableValue {

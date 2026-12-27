@@ -34,6 +34,8 @@ pub enum ClickAction {
     OpenConfigFile,
     /// Show the page of the window that starts the day.
     OpenStartDay,
+    /// Show the page of the window that ends the workday.
+    OpenEndWorkday,
     /// Show the Today page of the window.
     OpenToday,
 }

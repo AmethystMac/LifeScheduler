@@ -1,5 +1,7 @@
 use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use lifescheduler_core::time::{ClockTime, local_clock_time, logical_date, logical_day_start};
+use lifescheduler_core::time::{
+    ClockTime, local_clock_time, logical_date, logical_day_start, moment_in_day,
+};
 
 #[test]
 fn parses_valid_hhmm() {
@@ -244,4 +246,16 @@ fn local_clock_time_uses_the_time_zone_and_drops_seconds() {
 #[test]
 fn local_clock_time_of_an_impossible_timestamp_is_none() {
     assert_eq!(local_clock_time(i64::MAX, &Utc), None);
+}
+
+#[test]
+fn a_clock_time_is_found_in_its_logical_day_also_after_midnight() {
+    let moment = |time: &str| {
+        let time = ClockTime::parse(time).unwrap();
+        moment_in_day(date(2026, 12, 31), time, &plus_one(), boundary())
+    };
+    assert_eq!(moment("04:00"), Some(local(2026, 12, 31, 4, 0, 0)));
+    assert_eq!(moment("18:00"), Some(local(2026, 12, 31, 18, 0, 0)));
+    assert_eq!(moment("00:00"), Some(local(2027, 1, 1, 0, 0, 0)));
+    assert_eq!(moment("03:59"), Some(local(2027, 1, 1, 3, 59, 0)));
 }

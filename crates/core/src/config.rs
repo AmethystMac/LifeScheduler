@@ -76,6 +76,14 @@ pub struct WfhSettings {
     pub work_start: ClockTime,
     pub work_end_prompt: ClockTime,
     pub work_end_reprompt_minutes: u32,
+    /// The workday ends by itself at this time if the user hasn't ended it.
+    #[serde(default = "default_work_end_latest")]
+    pub work_end_latest: ClockTime,
+}
+
+/// For config files written before there was such a setting.
+fn default_work_end_latest() -> ClockTime {
+    ClockTime::parse("21:00").expect("the constant is a valid HH:MM")
 }
 
 #[derive(Debug, Clone, Deserialize)]

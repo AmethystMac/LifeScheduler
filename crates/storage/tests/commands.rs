@@ -57,8 +57,11 @@ fn start(day_type: DayType, priority: Option<&[&str]>) -> Command {
     Command::StartDay {
         day_type,
         priority: priority.map(names),
+        work_done: false,
     }
 }
+
+const END_WORKDAY: Command = Command::EndWorkday { priority: None };
 
 /// Adds a command the way a broken or newer program might, with this kind and payload.
 fn add_raw(db: &Db, kind: &str, payload: &str) {
@@ -94,16 +97,23 @@ fn a_new_database_has_no_pending_commands() {
 #[test]
 fn commands_are_read_back_as_they_were_sent_oldest_first() {
     let commands = [
-        start(DayType::Wfh, None),
-        start(DayType::Evening, Some(&["LeetCode", "Projects"])),
+        start(DayType::Workday, None),
+        Command::StartDay {
+            day_type: DayType::Workday,
+            priority: Some(names(&["LeetCode", "Projects"])),
+            work_done: true,
+        },
         start(DayType::Weekend, Some(&["Say \"hi\", 日本語"])),
         start(DayType::DayOff, None),
-        Command::EndWorkday,
+        END_WORKDAY,
+        Command::EndWorkday {
+            priority: Some(names(&["Projects", "LeetCode"])),
+        },
         Command::Replan,
     ];
     let mut db = db();
     // The clock may be set back in between; the order stays the order they were sent in.
-    let times = [100, 110, 120, 60, 70, 80];
+    let times = [100, 110, 120, 60, 70, 75, 80];
     for (at, command) in times.into_iter().zip(&commands) {
         db.add_command(at, command).unwrap();
     }
@@ -119,7 +129,10 @@ fn the_kind_and_payload_are_stored_as_text_and_json() {
     let mut db = db();
     db.add_command(1, &start(DayType::DayOff, Some(&["Hindi", "English"])))
         .unwrap();
-    db.add_command(2, &Command::EndWorkday).unwrap();
+    let evening = Command::EndWorkday {
+        priority: Some(names(&["Hindi"])),
+    };
+    db.add_command(2, &evening).unwrap();
     db.add_command(3, &Command::Replan).unwrap();
     let row = |id: i64| -> (String, String) {
         db.connection()
@@ -137,7 +150,9 @@ fn the_kind_and_payload_are_stored_as_text_and_json() {
         payload.contains(r#""priority":["Hindi","English"]"#),
         "{payload}"
     );
-    assert_eq!(row(2), ("end_workday".to_owned(), "{}".to_owned()));
+    assert!(payload.contains(r#""work_done":false"#), "{payload}");
+    let end = r#"{"priority":["Hindi"]}"#;
+    assert_eq!(row(2), ("end_workday".to_owned(), end.to_owned()));
     assert_eq!(row(3), ("replan".to_owned(), "{}".to_owned()));
 }
 
@@ -159,11 +174,11 @@ fn a_completed_command_saves_the_day_and_is_not_pending_any_more() {
 fn completing_a_command_can_change_a_stored_day() {
     let mut db = db();
     for _ in 0..2 {
-        db.add_command(100, &Command::EndWorkday).unwrap();
+        db.add_command(100, &END_WORKDAY).unwrap();
     }
     let ids: Vec<_> = pending(&db).iter().map(|p| p.id).collect();
     let started = StoredDay {
-        day_type: DayType::Wfh,
+        day_type: DayType::Workday,
         priority: Some(names(&["LeetCode", "Projects"])),
         started_at: 100,
         work_ended_at: None,
@@ -233,20 +248,21 @@ fn an_unreadable_command_does_not_hide_the_others() {
         "{}",
         r#"{"day_type":"nonsense"}"#,
         r#"{"day_type":7}"#,
-        r#"{"day_type":"wfh","priority":7}"#,
-        r#"{"day_type":"wfh","priority":["Projects",7]}"#,
+        r#"{"day_type":"workday","priority":7}"#,
+        r#"{"day_type":"workday","priority":["Projects",7]}"#,
+        r#"{"day_type":"workday","work_done":7}"#,
     ] {
         add_raw(&db, "start_day", payload);
     }
-    db.add_command(100, &Command::EndWorkday).unwrap();
+    db.add_command(100, &END_WORKDAY).unwrap();
 
     let pending = pending(&db);
-    assert_eq!(pending.len(), 9);
+    assert_eq!(pending.len(), 10);
     assert_eq!(
         pending[0].command,
         Err(CommandError::UnknownKind("make_tea".to_owned()))
     );
-    for broken in &pending[1..8] {
+    for broken in &pending[1..9] {
         assert!(
             matches!(
                 broken.command,
@@ -258,25 +274,47 @@ fn an_unreadable_command_does_not_hide_the_others() {
             "{broken:?}"
         );
     }
-    assert_eq!(pending[8].command, Ok(Command::EndWorkday));
+    assert_eq!(pending[9].command, Ok(END_WORKDAY));
 }
 
 #[test]
-fn a_start_without_a_priority_may_leave_it_out() {
+fn an_end_of_the_workday_with_an_unreadable_order_is_an_error() {
     let db = db();
-    add_raw(&db, "start_day", r#"{"day_type":"wfh"}"#);
-    assert_eq!(pending(&db)[0].command, Ok(start(DayType::Wfh, None)));
+    for payload in ["not json", r#"{"priority":"Projects"}"#] {
+        add_raw(&db, "end_workday", payload);
+    }
+    for broken in pending(&db) {
+        assert!(
+            matches!(
+                broken.command,
+                Err(CommandError::BadPayload {
+                    kind: "end_workday",
+                    ..
+                })
+            ),
+            "{broken:?}"
+        );
+    }
+}
+
+#[test]
+fn details_that_say_nothing_new_may_be_left_out() {
+    let db = db();
+    add_raw(&db, "end_workday", "{}");
+    assert_eq!(pending(&db)[0].command, Ok(END_WORKDAY));
+    add_raw(&db, "start_day", r#"{"day_type":"workday"}"#);
+    assert_eq!(pending(&db)[1].command, Ok(start(DayType::Workday, None)));
 }
 
 #[test]
 fn a_window_can_send_while_the_daemon_has_the_database_open() {
     let dir = TestDir::new("both-open");
     let daemon = Db::open(&dir.db_file()).unwrap();
-    send_command(&dir.db_file(), 100, &Command::EndWorkday).unwrap();
+    send_command(&dir.db_file(), 100, &END_WORKDAY).unwrap();
     let pending = pending(&daemon);
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].created_at, 100);
-    assert_eq!(pending[0].command, Ok(Command::EndWorkday));
+    assert_eq!(pending[0].command, Ok(END_WORKDAY));
 }
 
 #[test]
@@ -319,7 +357,7 @@ fn a_window_can_follow_what_becomes_of_its_command() {
     let send = |command: &Command| send_command(&dir.db_file(), 100, command).unwrap();
     let started = send(&start(DayType::Weekend, None));
     let refused = send(&Command::Replan);
-    let waiting = send(&Command::EndWorkday);
+    let waiting = send(&END_WORKDAY);
 
     let window = Db::open_read_only(&dir.db_file()).unwrap();
     let outcome = |id| window.command_outcome(id).unwrap();

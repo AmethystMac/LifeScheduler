@@ -23,17 +23,20 @@ pub enum Page {
     Today,
     /// Where the user starts the day.
     StartDay,
+    /// Where the user ends the workday.
+    EndWorkday,
 }
 
 impl Page {
     /// Every page, in the order the window offers them.
-    pub const ALL: [Page; 2] = [Page::Today, Page::StartDay];
+    pub const ALL: [Page; 3] = [Page::Today, Page::StartDay, Page::EndWorkday];
 
     /// The word for this page on the command line and in the file with the window's state.
     pub fn name(self) -> &'static str {
         match self {
             Page::Today => "today",
             Page::StartDay => "start-day",
+            Page::EndWorkday => "end-workday",
         }
     }
 
@@ -95,6 +98,10 @@ mod tests {
             parse(args(&["--ui", "start-day"])).unwrap(),
             Mode::Ui(Some(Page::StartDay))
         );
+        assert_eq!(
+            parse(args(&["--ui", "end-workday"])).unwrap(),
+            Mode::Ui(Some(Page::EndWorkday))
+        );
     }
 
     #[test]
@@ -104,7 +111,7 @@ mod tests {
 
     #[test]
     fn the_arguments_for_a_page_start_that_page() {
-        for page in [None, Some(Page::Today), Some(Page::StartDay)] {
+        for page in Page::ALL.into_iter().map(Some).chain([None]) {
             assert_eq!(parse(args(&ui_args(page))).unwrap(), Mode::Ui(page));
         }
     }

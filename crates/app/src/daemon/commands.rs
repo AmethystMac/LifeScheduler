@@ -15,19 +15,27 @@ pub fn apply(
 ) -> anyhow::Result<StoredDay> {
     let mut state = restore(date, stored.as_ref()).context("restoring the stored day")?;
     match command {
-        Command::StartDay { day_type, priority } => {
+        Command::StartDay {
+            day_type,
+            priority,
+            work_done,
+        } => {
             state.start(*day_type, at)?;
+            if *work_done {
+                state.end_workday(at)?;
+            }
             Ok(StoredDay {
                 day_type: *day_type,
                 priority: priority.clone(),
                 started_at: at,
-                work_ended_at: None,
+                work_ended_at: work_done.then_some(at),
             })
         }
-        Command::EndWorkday => {
+        Command::EndWorkday { priority } => {
             state.end_workday(at)?;
             let day = stored.ok_or(DayError::NotStarted)?;
             Ok(StoredDay {
+                priority: priority.clone().or(day.priority),
                 work_ended_at: Some(at),
                 ..day
             })
@@ -62,8 +70,11 @@ mod tests {
         Command::StartDay {
             day_type,
             priority: Some(vec!["LeetCode".to_owned(), "Projects".to_owned()]),
+            work_done: false,
         }
     }
+
+    const END_WORKDAY: Command = Command::EndWorkday { priority: None };
 
     fn day(day_type: DayType, work_ended_at: Option<i64>) -> StoredDay {
         StoredDay {
@@ -80,12 +91,7 @@ mod tests {
 
     #[test]
     fn starting_a_day_keeps_its_type_order_and_time() {
-        for day_type in [
-            DayType::Wfh,
-            DayType::Evening,
-            DayType::Weekend,
-            DayType::DayOff,
-        ] {
+        for day_type in [DayType::Workday, DayType::Weekend, DayType::DayOff] {
             assert_eq!(
                 apply(&start(day_type), 100, date(), None).unwrap(),
                 day(day_type, None)
@@ -96,9 +102,9 @@ mod tests {
     #[test]
     fn a_started_day_cannot_be_started_again() {
         for stored in [
-            day(DayType::Evening, None),
-            day(DayType::Wfh, None),
-            day(DayType::Wfh, Some(150)),
+            day(DayType::Weekend, None),
+            day(DayType::Workday, None),
+            day(DayType::Workday, Some(150)),
         ] {
             assert_eq!(
                 error(&start(DayType::Weekend), Some(stored)),
@@ -110,14 +116,34 @@ mod tests {
     #[test]
     fn ending_the_workday_adds_only_the_time_it_ended() {
         assert_eq!(
-            apply(
-                &Command::EndWorkday,
-                200,
-                date(),
-                Some(day(DayType::Wfh, None))
-            )
-            .unwrap(),
-            day(DayType::Wfh, Some(200))
+            apply(&END_WORKDAY, 200, date(), Some(day(DayType::Workday, None))).unwrap(),
+            day(DayType::Workday, Some(200))
+        );
+    }
+
+    #[test]
+    fn ending_the_workday_can_change_the_order_for_the_evening() {
+        let order = vec!["Projects".to_owned(), "LeetCode".to_owned()];
+        let command = Command::EndWorkday {
+            priority: Some(order.clone()),
+        };
+        let ended = apply(&command, 200, date(), Some(day(DayType::Workday, None))).unwrap();
+        assert_eq!(ended.priority, Some(order));
+        assert_eq!(ended.work_ended_at, Some(200));
+    }
+
+    #[test]
+    fn a_workday_whose_work_is_done_begins_with_the_evening() {
+        let start = |day_type| Command::StartDay {
+            day_type,
+            priority: None,
+            work_done: true,
+        };
+        let started = apply(&start(DayType::Workday), 100, date(), None).unwrap();
+        assert_eq!(started.work_ended_at, Some(100));
+        assert_eq!(
+            error(&start(DayType::Weekend), None),
+            "this day is not a workday"
         );
     }
 
@@ -126,22 +152,22 @@ mod tests {
         for (stored, expected) in [
             (None, "the day has not been started yet"),
             (
-                Some(day(DayType::Evening, None)),
-                "only a day working from home has a workday to end",
+                Some(day(DayType::Weekend, None)),
+                "this day is not a workday",
             ),
             (
-                Some(day(DayType::Wfh, Some(150))),
+                Some(day(DayType::Workday, Some(150))),
                 "the workday has already been ended",
             ),
         ] {
-            assert_eq!(error(&Command::EndWorkday, stored), expected);
+            assert_eq!(error(&END_WORKDAY, stored), expected);
         }
     }
 
     #[test]
     fn planning_again_is_refused_until_there_is_a_planner() {
         assert_eq!(
-            error(&Command::Replan, Some(day(DayType::Wfh, None))),
+            error(&Command::Replan, Some(day(DayType::Workday, None))),
             "planning is not available yet"
         );
     }

@@ -23,9 +23,14 @@ pub enum Command {
         /// The order of the categories for this day, first one first. `None` means the config's
         /// order.
         priority: Option<Vec<String>>,
+        /// For a workday: work is already over, so the evening begins right away.
+        work_done: bool,
     },
-    /// The workday of a WFH day is over.
-    EndWorkday,
+    /// The work of a workday is over.
+    EndWorkday {
+        /// The order of the categories from now on. `None` leaves it as it is.
+        priority: Option<Vec<String>>,
+    },
     /// Plan the rest of the day again.
     Replan,
 }
@@ -161,14 +166,19 @@ fn mark_processed(
 /// The kind and the JSON payload to store for `command`.
 fn command_to_text(command: &Command) -> (&'static str, String) {
     let (kind, payload) = match command {
-        Command::StartDay { day_type, priority } => (
+        Command::StartDay {
+            day_type,
+            priority,
+            work_done,
+        } => (
             START_DAY,
             json!({
                 "day_type": day_type_to_text(*day_type),
                 "priority": priority,
+                "work_done": work_done,
             }),
         ),
-        Command::EndWorkday => (END_WORKDAY, json!({})),
+        Command::EndWorkday { priority } => (END_WORKDAY, json!({ "priority": priority })),
         Command::Replan => (REPLAN, json!({})),
     };
     (kind, payload.to_string())
@@ -180,7 +190,10 @@ fn command_from_text(kind: String, payload: &str) -> Result<Command, CommandErro
             kind: START_DAY,
             problem,
         }),
-        END_WORKDAY => Ok(Command::EndWorkday),
+        END_WORKDAY => end_workday_from_json(payload).map_err(|problem| CommandError::BadPayload {
+            kind: END_WORKDAY,
+            problem,
+        }),
         REPLAN => Ok(Command::Replan),
         _ => Err(CommandError::UnknownKind(kind)),
     }
@@ -193,11 +206,27 @@ fn start_day_from_json(payload: &str) -> Result<Command, String> {
         .get("day_type")
         .and_then(Value::as_str)
         .ok_or("day_type is missing or not a text")?;
-    // Missing counts as null, which leaves the order to the config.
-    let priority = payload.get("priority").cloned().unwrap_or_default();
+    let work_done = match payload.get("work_done") {
+        None => false,
+        Some(value) => value.as_bool().ok_or("work_done is not true or false")?,
+    };
     Ok(Command::StartDay {
         day_type: day_type_from_text(day_type.to_owned()).map_err(|e| e.to_string())?,
-        priority: serde_json::from_value(priority)
-            .map_err(|e| format!("priority is not a list of names: {e}"))?,
+        priority: priority_from_json(&payload)?,
+        work_done,
     })
+}
+
+/// Reads the payload of an end-workday command. The error says what is wrong with it.
+fn end_workday_from_json(payload: &str) -> Result<Command, String> {
+    let payload: Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+    Ok(Command::EndWorkday {
+        priority: priority_from_json(&payload)?,
+    })
+}
+
+/// The order of the categories in a payload. Missing counts as null: the user didn't change it.
+fn priority_from_json(payload: &Value) -> Result<Option<Vec<String>>, String> {
+    let priority = payload.get("priority").cloned().unwrap_or_default();
+    serde_json::from_value(priority).map_err(|e| format!("priority is not a list of names: {e}"))
 }

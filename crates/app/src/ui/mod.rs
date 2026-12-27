@@ -2,8 +2,11 @@
 //! closed, so the always-on daemon never carries the memory of the window toolkit. The next one
 //! opens as this one was left.
 
+mod category_order;
 #[cfg(test)]
 mod drawing;
+mod end_workday;
+mod request;
 mod start_day;
 mod today;
 mod window_state;
@@ -16,8 +19,10 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use chrono::{Local, Utc};
 use eframe::egui;
+use lifescheduler_storage::Db;
 use tracing::{error, info, warn};
 
+use self::end_workday::EndWorkdayView;
 use self::start_day::StartDayView;
 use self::today::TodayView;
 use self::window_state::{Position, Seen, WindowState};
@@ -34,6 +39,9 @@ const ICON_SIZE: u32 = 64;
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 /// The same while the tray app is about to answer.
 const REFRESH_SOON: Duration = Duration::from_millis(200);
+
+/// Space between the parts of a page, in points.
+const SECTION_GAP: f32 = 12.0;
 
 /// How often to look again while another UI process is still starting or closing.
 const CLAIM_PAUSE: Duration = Duration::from_millis(50);
@@ -80,9 +88,10 @@ fn show(page: Option<Page>, paths: &AppPaths) -> anyhow::Result<()> {
         error!("using the built-in config because {problem}");
     }
     let boundary = config.config.settings.day_boundary;
+    let work_end_latest = config.config.wfh.work_end_latest;
     let state = state_to_open(&paths.window_file, page);
     let order = config.config.planning_order();
-    let order = order.into_iter().map(str::to_owned).collect();
+    let order: Vec<String> = order.into_iter().map(str::to_owned).collect();
     // Before there is a window: another process that finds one may ask for a page right away.
     let signals = PageSignals::listen(&Page::ALL.map(Page::name))
         .inspect_err(|e| warn!("the open window can't be sent to another page: {e}"))
@@ -90,7 +99,14 @@ fn show(page: Option<Page>, paths: &AppPaths) -> anyhow::Result<()> {
     let (page_requests, requested_pages) = mpsc::channel();
     let app = MainWindow {
         today: TodayView::new(paths.db_file.clone(), Local, boundary),
-        start_day: StartDayView::new(paths.db_file.clone(), Local, boundary, order),
+        start_day: StartDayView::new(
+            paths.db_file.clone(),
+            Local,
+            boundary,
+            work_end_latest,
+            order.clone(),
+        ),
+        end_workday: EndWorkdayView::new(paths.db_file.clone(), Local, boundary, order),
         requested_pages,
         next_refresh: Instant::now(),
         state,
@@ -171,6 +187,7 @@ fn state_to_open(file: &Path, page: Option<Page>) -> WindowState {
 struct MainWindow {
     today: TodayView<Local>,
     start_day: StartDayView<Local>,
+    end_workday: EndWorkdayView<Local>,
     /// Pages that other processes have asked for.
     requested_pages: Receiver<Page>,
     next_refresh: Instant,
@@ -187,6 +204,7 @@ impl MainWindow {
         let now = Utc::now().timestamp();
         self.today.refresh(now);
         self.start_day.refresh(now);
+        self.end_workday.refresh(now);
     }
 
     fn save_state(&mut self) {
@@ -225,17 +243,21 @@ impl eframe::App for MainWindow {
             self.refresh();
             self.next_refresh = now + REFRESH_EVERY;
         }
-        let day_started = self.start_day.is_started();
-        self.state.page = page_to_show(self.state.page, day_started);
+        let steps = NextSteps {
+            start_day: !self.start_day.is_started(),
+            end_workday: self.end_workday.is_workday_running(),
+        };
+        self.state.page = page_to_show(self.state.page, steps);
         egui::CentralPanel::default().show(ui, |ui| {
-            page_buttons(ui, &mut self.state.page, day_started);
+            page_buttons(ui, &mut self.state.page, steps);
             ui.separator();
             match self.state.page {
                 Page::Today => self.today.draw(ui),
                 Page::StartDay => self.start_day.draw(ui, Utc::now().timestamp()),
+                Page::EndWorkday => self.end_workday.draw(ui, Utc::now().timestamp()),
             }
         });
-        if self.start_day.is_answer_due() {
+        if self.start_day.is_answer_due() || self.end_workday.is_answer_due() {
             self.next_refresh = self.next_refresh.min(now + REFRESH_SOON);
         }
         ui.ctx()
@@ -247,10 +269,28 @@ impl eframe::App for MainWindow {
     }
 }
 
-/// The page to show when `page` is asked for: a day is only started once.
-fn page_to_show(page: Page, day_started: bool) -> Page {
+/// The database in `file`, opened for reading the first time it is needed.
+fn opened<'a>(db: &'a mut Option<Db>, file: &Path) -> anyhow::Result<&'a Db> {
+    Ok(match db {
+        Some(db) => db,
+        closed => closed.insert(
+            Db::open_read_only(file).with_context(|| format!("opening {}", file.display()))?,
+        ),
+    })
+}
+
+/// What the user can do next. Each of these has a page that is only there until it is done.
+#[derive(Debug, Clone, Copy)]
+struct NextSteps {
+    start_day: bool,
+    end_workday: bool,
+}
+
+/// The page to show when `page` is asked for: Today if it has nothing left to do.
+fn page_to_show(page: Page, steps: NextSteps) -> Page {
     match page {
-        Page::StartDay if day_started => Page::Today,
+        Page::StartDay if !steps.start_day => Page::Today,
+        Page::EndWorkday if !steps.end_workday => Page::Today,
         page => page,
     }
 }
@@ -259,14 +299,15 @@ fn page_title(page: Page) -> &'static str {
     match page {
         Page::Today => "Today",
         Page::StartDay => "Start day",
+        Page::EndWorkday => "End workday",
     }
 }
 
 /// Draws a button for every page that can be shown, and changes `page` when one is clicked.
-fn page_buttons(ui: &mut egui::Ui, page: &mut Page, day_started: bool) {
+fn page_buttons(ui: &mut egui::Ui, page: &mut Page, steps: NextSteps) {
     ui.horizontal(|ui| {
         for choice in Page::ALL {
-            if page_to_show(choice, day_started) == choice {
+            if page_to_show(choice, steps) == choice {
                 ui.selectable_value(page, choice, page_title(choice));
             }
         }
@@ -376,26 +417,47 @@ mod tests {
     }
 
     #[test]
-    fn a_started_day_leads_from_the_start_day_page_to_today() {
-        for (page, day_started, expected) in [
-            (Page::StartDay, false, Page::StartDay),
-            (Page::StartDay, true, Page::Today),
-            (Page::Today, false, Page::Today),
-            (Page::Today, true, Page::Today),
+    fn a_page_with_nothing_left_to_do_leads_to_today() {
+        for (page, steps, expected) in [
+            (Page::StartDay, TO_START, Page::StartDay),
+            (Page::StartDay, WORKING, Page::Today),
+            (Page::StartDay, NOTHING, Page::Today),
+            (Page::EndWorkday, TO_START, Page::Today),
+            (Page::EndWorkday, WORKING, Page::EndWorkday),
+            (Page::EndWorkday, NOTHING, Page::Today),
+            (Page::Today, TO_START, Page::Today),
+            (Page::Today, WORKING, Page::Today),
         ] {
-            assert_eq!(page_to_show(page, day_started), expected);
+            assert_eq!(page_to_show(page, steps), expected, "{page:?}, {steps:?}");
         }
     }
 
+    const TO_START: NextSteps = NextSteps {
+        start_day: true,
+        end_workday: false,
+    };
+    const WORKING: NextSteps = NextSteps {
+        start_day: false,
+        end_workday: true,
+    };
+    const NOTHING: NextSteps = NextSteps {
+        start_day: false,
+        end_workday: false,
+    };
+
     #[test]
-    fn the_page_buttons_change_the_page_and_start_day_goes_once_it_is_done() {
-        let texts =
-            |day_started| drawing::texts(|ui| page_buttons(ui, &mut { Page::Today }, day_started));
-        assert_eq!(texts(false), ["Today", "Start day"]);
-        assert_eq!(texts(true), ["Today"]);
+    fn the_page_buttons_change_the_page_and_are_only_there_while_there_is_something_to_do() {
+        let texts = |steps| drawing::texts(|ui| page_buttons(ui, &mut { Page::Today }, steps));
+        assert_eq!(texts(TO_START), ["Today", "Start day"]);
+        assert_eq!(texts(WORKING), ["Today", "End workday"]);
+        assert_eq!(texts(NOTHING), ["Today"]);
         let mut page = Page::Today;
-        for (label, expected) in [("Start day", Page::StartDay), ("Today", Page::Today)] {
-            drawing::click(label, 0, |ui| page_buttons(ui, &mut page, false));
+        for (label, steps, expected) in [
+            ("Start day", TO_START, Page::StartDay),
+            ("Today", TO_START, Page::Today),
+            ("End workday", WORKING, Page::EndWorkday),
+        ] {
+            drawing::click(label, 0, |ui| page_buttons(ui, &mut page, steps));
             assert_eq!(page, expected);
         }
     }
