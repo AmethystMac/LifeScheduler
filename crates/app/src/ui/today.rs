@@ -1,4 +1,4 @@
-//! The Today page: the state of the day, its plan and the time per category so far.
+//! The Today page: the state of the day, its timeline, its plan and the time per category so far.
 
 use std::path::PathBuf;
 
@@ -12,6 +12,7 @@ use tracing::warn;
 
 use super::plan_list::{self, CategoryColors};
 use super::time_list::TimeSoFar;
+use super::timeline::Timeline;
 use super::{SECTION_GAP, opened};
 
 /// What the database knows about one logical day.
@@ -24,6 +25,7 @@ struct Today {
     day: Option<StoredDay>,
     /// The newest one, or `None` until there is one.
     plan: Option<StoredPlan>,
+    timeline: Timeline,
     time: TimeSoFar,
 }
 
@@ -36,30 +38,38 @@ impl Today {
             now,
             day: db.day_on(date).context("reading the day")?,
             plan: db.latest_plan(date).context("reading the plan")?,
+            timeline: Timeline::read(db, date, tz, boundary)?,
             time: TimeSoFar::read(db, date)?,
         })
     }
 
-    /// Draws the day with local times.
-    fn draw<Tz: TimeZone>(&self, ui: &mut egui::Ui, tz: &Tz, colors: &CategoryColors) {
+    /// Draws the day with local times. `whole_day` is the switch of the timeline.
+    fn draw<Tz: TimeZone>(
+        &self,
+        ui: &mut egui::Ui,
+        tz: &Tz,
+        colors: &CategoryColors,
+        whole_day: &mut bool,
+    ) {
         ui.label(self.date.format("%A, %-d %B %Y").to_string());
-        match &self.day {
-            None => {
-                ui.label("Day not started");
-            }
-            Some(day) => {
-                ui.label(day_text(day, tz));
-                ui.add_space(SECTION_GAP);
-                ui.strong("Plan");
-                match &self.plan {
-                    Some(plan) => plan_list::draw(ui, plan, self.now, tz, colors),
-                    None => {
-                        ui.label("No plan yet");
-                    }
+        ui.label(match &self.day {
+            None => "Day not started".to_owned(),
+            Some(day) => day_text(day, tz),
+        });
+        let plan = self.plan.as_ref();
+        self.timeline
+            .draw(ui, plan, self.now, tz, colors, whole_day);
+        ui.add_space(SECTION_GAP);
+        if self.day.is_some() {
+            ui.strong("Plan");
+            match plan {
+                Some(plan) => plan_list::draw(ui, plan, self.now, tz, colors),
+                None => {
+                    ui.label("No plan yet");
                 }
-                ui.add_space(SECTION_GAP);
-                ui.strong("Time so far");
             }
+            ui.add_space(SECTION_GAP);
+            ui.strong("Time so far");
         }
         self.time.draw(ui);
     }
@@ -142,14 +152,15 @@ impl<Tz: TimeZone> TodayView<Tz> {
         Today::read(db, now, &self.tz, self.boundary)
     }
 
-    /// Draws what the last refresh found.
-    pub fn draw(&self, ui: &mut egui::Ui) {
+    /// Draws what the last refresh found. A click on the switch of the timeline changes
+    /// `whole_day`.
+    pub fn draw(&self, ui: &mut egui::Ui, whole_day: &mut bool) {
         match &self.content {
             Ok(None) => {}
             Ok(Some(today)) => {
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
-                    .show(ui, |ui| today.draw(ui, &self.tz, &self.colors));
+                    .show(ui, |ui| today.draw(ui, &self.tz, &self.colors, whole_day));
             }
             Err(problem) => {
                 ui.label("Can't show today");
@@ -224,12 +235,34 @@ mod tests {
     /// What the page says about the day at `now`, from top to bottom.
     fn lines(db: &Db, now: i64) -> Vec<String> {
         let today = Today::read(db, now, &tz(), boundary()).unwrap();
-        without_arrows(drawing::texts(|ui| today.draw(ui, &tz(), &colors())))
+        without_extras(drawing::texts(|ui| {
+            today.draw(ui, &tz(), &colors(), &mut false);
+        }))
     }
 
-    /// Leaves out the arrows of the categories that can be opened.
-    fn without_arrows(mut texts: Vec<String>) -> Vec<String> {
-        texts.retain(|text| text != drawing::ARROW_RIGHT);
+    /// Leaves out the arrows of the categories that can be opened, and the timeline.
+    fn without_extras(mut texts: Vec<String>) -> Vec<String> {
+        let extras = [
+            drawing::ARROW_RIGHT,
+            "Timeline",
+            "Whole day",
+            "Planned",
+            "Actual",
+        ];
+        texts.retain(|text| !extras.contains(&text.as_str()) && !is_hour(text));
+        texts
+    }
+
+    /// Whether this is one of the hours under the timeline.
+    fn is_hour(text: &str) -> bool {
+        ClockTime::parse(text).is_some()
+    }
+
+    /// What is written on the timeline: its hours from left to right.
+    fn hours(db: &Db, now: i64, whole_day: &mut bool) -> Vec<String> {
+        let today = Today::read(db, now, &tz(), boundary()).unwrap();
+        let mut texts = drawing::texts(|ui| today.draw(ui, &tz(), &colors(), whole_day));
+        texts.retain(|text| is_hour(text));
         texts
     }
 
@@ -363,6 +396,80 @@ mod tests {
     }
 
     #[test]
+    fn the_timeline_covers_the_plan_and_what_was_done() {
+        let mut planned = Db::open_in_memory().unwrap();
+        planned_evening(&mut planned);
+        assert_eq!(
+            hours(&planned, at(21, 19, 10), &mut false),
+            ["18:00", "19:00", "20:00"]
+        );
+        // Not started, so there is no plan.
+        let mut tracked = Db::open_in_memory().unwrap();
+        tracked
+            .save_spans(&[span(21, at(21, 9, 10), HOUR, "English")])
+            .unwrap();
+        assert_eq!(
+            hours(&tracked, at(21, 10, 10), &mut false),
+            ["09:00", "10:00", "11:00"]
+        );
+    }
+
+    #[test]
+    fn a_day_without_anything_has_no_timeline() {
+        let db = Db::open_in_memory().unwrap();
+        for mut whole_day in [false, true] {
+            let today = Today::read(&db, at(26, 9, 0), &tz(), boundary()).unwrap();
+            let texts = drawing::texts(|ui| today.draw(ui, &tz(), &colors(), &mut whole_day));
+            assert_eq!(texts.len(), 3, "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_switch_shows_the_whole_day_and_back() {
+        let mut db = Db::open_in_memory().unwrap();
+        planned_evening(&mut db);
+        let now = at(21, 19, 10);
+        let today = Today::read(&db, now, &tz(), boundary()).unwrap();
+        let mut whole_day = false;
+        drawing::click("Whole day", 0, |ui| {
+            today.draw(ui, &tz(), &colors(), &mut whole_day);
+        });
+        assert!(whole_day);
+        let shown = hours(&db, now, &mut whole_day);
+        assert_eq!(shown.len(), 25, "{shown:?}");
+        assert_eq!((shown[0].as_str(), shown[24].as_str()), ("04:00", "04:00"));
+        drawing::click("Whole day", 0, |ui| {
+            today.draw(ui, &tz(), &colors(), &mut whole_day);
+        });
+        assert!(!whole_day);
+    }
+
+    #[test]
+    fn the_mouse_over_the_timeline_tells_what_is_there() {
+        let mut db = Db::open_in_memory().unwrap();
+        planned_evening(&mut db);
+        save_plan(
+            &mut db,
+            &[task(at(21, 18, 30), at(21, 20, 0), "Projects")],
+            &[],
+        );
+        db.save_spans(&[span(21, at(21, 18, 40), 30 * MINUTE, "English")])
+            .unwrap();
+        let today = Today::read(&db, at(21, 19, 10), &tz(), boundary()).unwrap();
+        // The tooltip is the last thing that is drawn.
+        let last = |hour, row| {
+            let screen = drawing::Screen::new();
+            let mut draw = |ui: &mut egui::Ui| today.draw(ui, &tz(), &colors(), &mut false);
+            let before = screen.texts(&mut draw).len();
+            let mut texts = screen.texts_with_mouse_at(hour, row, draw);
+            texts.split_off(before)
+        };
+        assert_eq!(last("19:00", "Planned"), ["Projects, 18:30–20:00"]);
+        assert_eq!(last("19:00", "Actual"), ["English, 18:40–19:10"]);
+        assert!(last("20:00", "Actual").is_empty());
+    }
+
+    #[test]
     fn a_task_for_any_time_is_listed_without_a_time_of_its_own() {
         let mut db = Db::open_in_memory().unwrap();
         start_day(&db, "2026-12-21", "day_off", at(21, 10, 0), None);
@@ -493,7 +600,7 @@ mod tests {
 
     /// Every piece of text that `view` puts on the screen, drawn without a real window.
     fn drawn(view: &TodayView<FixedOffset>) -> Vec<String> {
-        without_arrows(drawing::texts(|ui| view.draw(ui)))
+        without_extras(drawing::texts(|ui| view.draw(ui, &mut false)))
     }
 
     #[test]

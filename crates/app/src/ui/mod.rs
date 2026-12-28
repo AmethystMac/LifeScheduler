@@ -10,6 +10,7 @@ mod plan_list;
 mod request;
 mod start_day;
 mod time_list;
+mod timeline;
 mod today;
 mod window_state;
 
@@ -256,7 +257,7 @@ impl eframe::App for MainWindow {
             page_buttons(ui, &mut self.state.page, steps);
             ui.separator();
             match self.state.page {
-                Page::Today => self.today.draw(ui),
+                Page::Today => self.today.draw(ui, &mut self.state.whole_day),
                 Page::StartDay => self.start_day.draw(ui, Utc::now().timestamp()),
                 Page::EndWorkday => self.end_workday.draw(ui, Utc::now().timestamp()),
             }

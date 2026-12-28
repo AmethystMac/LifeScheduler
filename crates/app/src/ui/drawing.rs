@@ -21,7 +21,8 @@ fn frame(
                 let middle = text.visual_bounding_rect().center();
                 texts.push((text.galley.text().to_owned(), middle));
             }
-            egui::Shape::Path(path) if path.points.len() == 3 => {
+            // The tick of a checkbox has three points too, but it is an open line.
+            egui::Shape::Path(path) if path.closed && path.points.len() == 3 => {
                 let area = egui::Rect::from_points(&path.points);
                 let at_left = |point: &&egui::Pos2| point.x < area.left() + 0.1;
                 let above = |point: &&egui::Pos2| point.y < area.center().y;
@@ -59,7 +60,12 @@ impl Screen {
     pub fn new() -> Self {
         let ctx = egui::Context::default();
         // What is opened is there in the next frame, not bit by bit.
-        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        ctx.all_styles_mut(|style| {
+            style.animation_time = 0.0;
+            // So are tooltips.
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
         Self(ctx)
     }
 
@@ -69,6 +75,28 @@ impl Screen {
             .into_iter()
             .map(|(text, _)| text)
             .collect()
+    }
+
+    /// Every piece of text on the screen while the mouse is right of or left of the text `row` and
+    /// above or below the text `column`.
+    pub fn texts_with_mouse_at(
+        &self,
+        column: &str,
+        row: &str,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> Vec<String> {
+        let shown = frame(&self.0, Vec::new(), &mut draw);
+        let place = |label: &str| {
+            let found = shown.iter().find(|(text, _)| text == label);
+            found
+                .unwrap_or_else(|| panic!("{label:?} is not on the screen"))
+                .1
+        };
+        let mouse = egui::pos2(place(column).x, place(row).y);
+        frame(&self.0, vec![egui::Event::PointerMoved(mouse)], &mut draw);
+        // A new tooltip is measured in its first frame and shown in the next one.
+        self.texts(&mut draw);
+        self.texts(draw)
     }
 
     /// Clicks on the `nth` (from 0) piece of text that says `label`.

@@ -46,7 +46,7 @@ On first run the app creates `%APPDATA%\LifeScheduler\` with:
 | `config.toml` | Categories, rules, targets and day templates. Edit it by hand. |
 | `data.db` | SQLite database (WAL mode) with your tracked time, including window titles. |
 | `icon.png` | The icon shown on notifications, written again on every start. |
-| `window.toml` | Page, size and position of the window, written by the app. Delete it to go back to the defaults. |
+| `window.toml` | Page, size and position of the window and the *Whole day* switch, written by the app. Delete it to go back to the defaults. |
 | `logs\lifescheduler.YYYY-MM-DD.log` | Daily log files; the last 14 are kept. |
 
 It also registers its name and icon for notifications under
@@ -129,6 +129,18 @@ off or asleep are left out unless they are still going on.
 At `bedtime` and at `bedtime_final_nudge`, a notification says that it is time to stop, on every kind of
 day. While Work Mode is on or the PC is locked, all of these wait; after that you only see what is on then.
 
+## The timeline
+
+At the top of the Today page, a bar shows the day in colour: what was planned in the upper row, what you
+really did in the lower one. The vertical line is now. It is there as soon as something is planned or tracked.
+
+- It shows the hours from the first thing planned or tracked until the end of the plan, or until now if that
+  is later. Switch on *Whole day* to see all of it, from one `day_boundary` (04:00) to the next. The window
+  remembers the switch.
+- Categories have their `color` from `config.toml`. Work, meals and Free are grey, Uncategorized is light
+  grey, Away is very faint and Device off is hatched. Where nothing was tracked, the row is empty.
+- Hold the mouse over a piece to see its name and times.
+
 ## The time so far
 
 Under the plan, the Today page lists today's time per category, longest first. It includes Work, Away,
@@ -146,7 +158,7 @@ Right-click the icon for the menu:
 
 | Item | What it does |
 |---|---|
-| *Open Today* | Opens the window on the Today page: the date, whether the day has been started, the plan and the time per category so far, updated every 2 seconds. |
+| *Open Today* | Opens the window on the Today page: the date, whether the day has been started, the timeline, the plan and the time per category so far, updated every 2 seconds. |
 | *Start day…* | Opens the window on the Start day page. Only there until the day is started. |
 | *End workday…* | Opens the window on the End workday page. Only there while a workday is going on. |
 | *Work Mode* | Turns Work Mode on or off. The check mark shows whether it is on. |

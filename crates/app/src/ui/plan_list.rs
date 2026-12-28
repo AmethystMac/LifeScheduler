@@ -15,7 +15,7 @@ const SQUARE: f32 = 10.0;
 /// How much of its colour the square of a past block keeps.
 const PAST_COLOR: f32 = 0.4;
 /// For everything that has no colour in the config.
-const NO_COLOR: egui::Color32 = egui::Color32::GRAY;
+pub const NO_COLOR: egui::Color32 = egui::Color32::GRAY;
 
 /// The colours of the categories, by name.
 pub struct CategoryColors(HashMap<String, egui::Color32>);
@@ -30,7 +30,8 @@ impl CategoryColors {
         Self(categories.iter().filter_map(color).collect())
     }
 
-    fn of(&self, name: &str) -> egui::Color32 {
+    /// The colour of the category `name`, or [`NO_COLOR`].
+    pub fn of(&self, name: &str) -> egui::Color32 {
         self.0.get(name).copied().unwrap_or(NO_COLOR)
     }
 }

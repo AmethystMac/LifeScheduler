@@ -1,5 +1,5 @@
-//! How the window looked when it was last open: its page, size and position. Kept in a small file
-//! of its own, because the window may not write to the database.
+//! How the window looked when it was last open: its page, size, position and
+//! switches. Kept in a small file of its own, because the window may not write to the database.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -42,6 +42,8 @@ pub struct WindowState {
     pub size: [f32; 2],
     /// `None` leaves the choice to Windows.
     pub position: Option<Position>,
+    /// Whether the timeline shows the whole day or only the used part.
+    pub whole_day: bool,
 }
 
 /// What the window looks like right now.
@@ -63,6 +65,7 @@ struct StateFile {
     x: Option<f32>,
     y: Option<f32>,
     scale: Option<f32>,
+    whole_day: Option<bool>,
 }
 
 impl Default for WindowState {
@@ -72,6 +75,7 @@ impl Default for WindowState {
             maximized: false,
             size: DEFAULT_SIZE,
             position: None,
+            whole_day: false,
         }
     }
 }
@@ -185,6 +189,7 @@ impl From<StateFile> for WindowState {
                 file.height.unwrap_or(default.size[1]),
             ]),
             position,
+            whole_day: file.whole_day.unwrap_or(default.whole_day),
         }
     }
 }
@@ -199,6 +204,7 @@ impl From<WindowState> for StateFile {
             x: state.position.map(|position| position.x),
             y: state.position.map(|position| position.y),
             scale: state.position.map(|position| position.scale),
+            whole_day: Some(state.whole_day),
         }
     }
 }
@@ -276,6 +282,7 @@ mod tests {
                     y: 33.6,
                     scale: 1.25,
                 }),
+                whole_day: true,
             },
         ] {
             state.save(&file.path).unwrap();
