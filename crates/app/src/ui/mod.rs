@@ -6,6 +6,7 @@ mod category_order;
 #[cfg(test)]
 mod drawing;
 mod end_workday;
+mod plan_list;
 mod request;
 mod start_day;
 mod today;
@@ -23,6 +24,7 @@ use lifescheduler_storage::Db;
 use tracing::{error, info, warn};
 
 use self::end_workday::EndWorkdayView;
+use self::plan_list::CategoryColors;
 use self::start_day::StartDayView;
 use self::today::TodayView;
 use self::window_state::{Position, Seen, WindowState};
@@ -89,6 +91,7 @@ fn show(page: Option<Page>, paths: &AppPaths) -> anyhow::Result<()> {
     }
     let boundary = config.config.settings.day_boundary;
     let work_end_latest = config.config.wfh.work_end_latest;
+    let colors = CategoryColors::new(&config.config.categories);
     let state = state_to_open(&paths.window_file, page);
     let order = config.config.planning_order();
     let order: Vec<String> = order.into_iter().map(str::to_owned).collect();
@@ -98,7 +101,7 @@ fn show(page: Option<Page>, paths: &AppPaths) -> anyhow::Result<()> {
         .ok();
     let (page_requests, requested_pages) = mpsc::channel();
     let app = MainWindow {
-        today: TodayView::new(paths.db_file.clone(), Local, boundary),
+        today: TodayView::new(paths.db_file.clone(), Local, boundary, colors),
         start_day: StartDayView::new(
             paths.db_file.clone(),
             Local,

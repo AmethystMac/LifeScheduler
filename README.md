@@ -5,11 +5,10 @@ maps that time to categories with rules you write in a TOML file, and plans your
 you start it. It never touches the network.
 
 > Status: early. The app tracks your activity in the background and saves it to the database.
-> You can start the day and choose what comes first, and a plain window shows today's time per
-> category. In the evening the app asks whether your workday has ended. Work Mode counts all time as
-> Work while you are in a meeting on another computer.
-> The day is planned when you start it and again when something gets in the way. The window doesn't show
-> the plan yet; for now it is in the log.
+> You can start the day and choose what comes first. The day is planned when you start it and again
+> when something gets in the way, and a window shows the plan and today's time per category. In the
+> evening the app asks whether your workday has ended. Work Mode counts all time as Work while you are
+> in a meeting on another computer.
 
 ## Requirements
 
@@ -113,6 +112,11 @@ what you have already done this week. The rest of the day is planned again when 
 when the workday ends, when you reload the config and when you choose *Replan from now* in the tray menu.
 Doing something else than planned changes nothing.
 
+The Today page of the window lists the planned blocks with their times. The current one is highlighted
+and past ones are dimmed. The squares have the `color` of the category in `config.toml`; Work, meals and
+Free are grey. After changing a colour, close the window and open it again. On a day off, a task that you
+can do whenever you like is listed under the blocks. The plan can't be edited there.
+
 - What is already past stays in the plan, and what you really did today counts.
 - An allowance like Games is never cut. If its time is missed, it moves later and tasks get less.
 - The first plan ends at `bedtime` (23:30). A new plan may go on until `bedtime_final_nudge` (00:00) with
@@ -124,7 +128,7 @@ Right-click the icon for the menu:
 
 | Item | What it does |
 |---|---|
-| *Open Today* | Opens the window on the Today page: the date, whether the day has been started and the time per category so far, updated every 2 seconds. |
+| *Open Today* | Opens the window on the Today page: the date, whether the day has been started, the plan and the time per category so far, updated every 2 seconds. |
 | *Start day…* | Opens the window on the Start day page. Only there until the day is started. |
 | *End workday…* | Opens the window on the End workday page. Only there while a workday is going on. |
 | *Work Mode* | Turns Work Mode on or off. The check mark shows whether it is on. |

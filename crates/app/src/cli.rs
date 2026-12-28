@@ -19,7 +19,7 @@ pub enum Mode {
 /// A page of the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    /// What happened today so far.
+    /// The plan of today and what happened so far.
     Today,
     /// Where the user starts the day.
     StartDay,
