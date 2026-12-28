@@ -262,6 +262,61 @@ fn uncategorized_titles_add_up_repeats_and_leave_out_other_categories() {
     );
 }
 
+/// A day with every built-in category, and time with and without an app and a title.
+fn mixed_day() -> Db {
+    let work = |start_at, end_at, state, exe| Span {
+        state,
+        ..active(start_at, end_at, "Work", exe, None)
+    };
+    db_with(&[
+        active(0, 100, "Projects", CODE, Some("a")),
+        active(100, 170, "Projects", FIREFOX, Some("b")),
+        work(170, 400, ActivityState::WorkMode, None),
+        work(400, 411, ActivityState::IdleCounted, CODE),
+        away(411, 500),
+        Span {
+            state: ActivityState::DeviceOff,
+            ..active(500, 900, "Device off", None, None)
+        },
+        active(900, 923, "Uncategorized", FIREFOX, Some("News")),
+        active(923, 930, "Uncategorized", CODE, None),
+        active(930, 931, "Uncategorized", None, None),
+        away(931, 960),
+        active(960, 999, "Uncategorized", FIREFOX, Some("Weather")),
+    ])
+}
+
+#[test]
+fn the_apps_of_every_category_add_up_to_its_time() {
+    let db = mixed_day();
+    let apps = db.app_totals(day(17)).unwrap();
+    let added_up: Vec<_> = category_totals(&db, day(17))
+        .into_iter()
+        .map(|(category, seconds)| {
+            let own = apps.iter().filter(|app| app.category == category);
+            let own_seconds: i64 = own.map(|app| app.seconds).sum();
+            (category, seconds, own_seconds)
+        })
+        .collect();
+    let expected = [
+        ("Device off", 400),
+        ("Work", 241),
+        ("Projects", 170),
+        ("Away", 118),
+        ("Uncategorized", 70),
+    ];
+    assert_eq!(
+        added_up,
+        expected.map(|(category, seconds)| (category.to_string(), seconds, seconds))
+    );
+}
+
+#[test]
+fn the_uncategorized_titles_add_up_to_the_time_without_a_category() {
+    let titles = mixed_day().uncategorized_titles(day(17)).unwrap();
+    assert_eq!(titles.iter().map(|title| title.seconds).sum::<i64>(), 70);
+}
+
 #[test]
 fn unreadable_state_is_an_error_not_a_panic() {
     let db = db_with(&[away(100, 200)]);

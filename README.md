@@ -6,8 +6,8 @@ you start it. It never touches the network.
 
 > Status: early. The app tracks your activity in the background and saves it to the database.
 > You can start the day and choose what comes first. The day is planned when you start it and again
-> when something gets in the way, and a window shows the plan and today's time per category. In the
-> evening the app asks whether your workday has ended. Work Mode counts all time as Work while you are
+> when something gets in the way, and a window shows the plan and today's time per category and app. In
+> the evening the app asks whether your workday has ended. Work Mode counts all time as Work while you are
 > in a meeting on another computer.
 
 ## Requirements
@@ -121,6 +121,17 @@ can do whenever you like is listed under the blocks. The plan can't be edited th
 - An allowance like Games is never cut. If its time is missed, it moves later and tasks get less.
 - The first plan ends at `bedtime` (23:30). A new plan may go on until `bedtime_final_nudge` (00:00) with
   tasks that didn't fit. Whatever is left over stays in the week.
+
+## The time so far
+
+Under the plan, the Today page lists today's time per category, longest first. It includes Work, Away,
+Device off (the PC was off or asleep, or the app wasn't running) and Uncategorized.
+
+- Click a category to see the apps behind it, and click it again to close it.
+- *Uncategorized* shows the titles of the windows that no rule matched, each with its app. Use them to
+  write new rules in `config.toml`.
+- Away and Device off have no apps, so they can't be opened. "No app" under Work is Work Mode or time
+  while the PC was locked.
 
 ## Tray menu
 

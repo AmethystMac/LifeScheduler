@@ -9,6 +9,7 @@ mod end_workday;
 mod plan_list;
 mod request;
 mod start_day;
+mod time_list;
 mod today;
 mod window_state;
 

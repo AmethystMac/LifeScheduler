@@ -7,10 +7,11 @@ use chrono::{NaiveDate, TimeZone};
 use eframe::egui;
 use lifescheduler_core::day::DayType;
 use lifescheduler_core::time::{ClockTime, local_clock_time, logical_date};
-use lifescheduler_storage::{CategoryTotal, Db, StoredDay, StoredPlan};
+use lifescheduler_storage::{Db, StoredDay, StoredPlan};
 use tracing::warn;
 
 use super::plan_list::{self, CategoryColors};
+use super::time_list::TimeSoFar;
 use super::{SECTION_GAP, opened};
 
 /// What the database knows about one logical day.
@@ -23,7 +24,7 @@ struct Today {
     day: Option<StoredDay>,
     /// The newest one, or `None` until there is one.
     plan: Option<StoredPlan>,
-    totals: Vec<CategoryTotal>,
+    time: TimeSoFar,
 }
 
 impl Today {
@@ -35,7 +36,7 @@ impl Today {
             now,
             day: db.day_on(date).context("reading the day")?,
             plan: db.latest_plan(date).context("reading the plan")?,
-            totals: db.category_totals(date).context("reading today's time")?,
+            time: TimeSoFar::read(db, date)?,
         })
     }
 
@@ -60,13 +61,7 @@ impl Today {
                 ui.strong("Time so far");
             }
         }
-        if self.totals.is_empty() {
-            ui.label("Nothing tracked yet");
-        }
-        for total in &self.totals {
-            let time = duration_text(total.seconds);
-            ui.label(format!("{}: {time}", total.category));
-        }
+        self.time.draw(ui);
     }
 }
 
@@ -229,7 +224,13 @@ mod tests {
     /// What the page says about the day at `now`, from top to bottom.
     fn lines(db: &Db, now: i64) -> Vec<String> {
         let today = Today::read(db, now, &tz(), boundary()).unwrap();
-        drawing::texts(|ui| today.draw(ui, &tz(), &colors()))
+        without_arrows(drawing::texts(|ui| today.draw(ui, &tz(), &colors())))
+    }
+
+    /// Leaves out the arrows of the categories that can be opened.
+    fn without_arrows(mut texts: Vec<String>) -> Vec<String> {
+        texts.retain(|text| text != drawing::ARROW_RIGHT);
+        texts
     }
 
     fn task(start_at: i64, end_at: i64, category: &str) -> StoredBlock {
@@ -492,7 +493,7 @@ mod tests {
 
     /// Every piece of text that `view` puts on the screen, drawn without a real window.
     fn drawn(view: &TodayView<FixedOffset>) -> Vec<String> {
-        drawing::texts(|ui| view.draw(ui))
+        without_arrows(drawing::texts(|ui| view.draw(ui)))
     }
 
     #[test]
