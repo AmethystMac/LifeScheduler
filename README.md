@@ -122,6 +122,13 @@ can do whenever you like is listed under the blocks. The plan can't be edited th
 - The first plan ends at `bedtime` (23:30). A new plan may go on until `bedtime_final_nudge` (00:00) with
   tasks that didn't fit. Whatever is left over stays in the week.
 
+When a block starts, a notification says what is on, for example "Now: Projects until 23:30". Click it to
+open the Today page. Each block is announced once, Free is not, and blocks that started while the PC was
+off or asleep are left out unless they are still going on.
+
+At `bedtime` and at `bedtime_final_nudge`, a notification says that it is time to stop, on every kind of
+day. While Work Mode is on or the PC is locked, all of these wait; after that you only see what is on then.
+
 ## The time so far
 
 Under the plan, the Today page lists today's time per category, longest first. It includes Work, Away,

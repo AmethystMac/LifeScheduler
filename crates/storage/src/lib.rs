@@ -5,6 +5,7 @@ mod commands;
 mod days;
 mod events;
 mod migrations;
+mod nudges;
 mod plans;
 mod spans;
 mod work_mode;

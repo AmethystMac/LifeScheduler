@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("sql/0003_day_priority.sql"),
     include_str!("sql/0004_workday.sql"),
     include_str!("sql/0005_plan_anytime.sql"),
+    include_str!("sql/0006_bedtime_nudge.sql"),
 ];
 
 /// The schema version this build creates and understands.

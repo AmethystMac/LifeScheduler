@@ -19,7 +19,7 @@ use tracing::{error, info, warn};
 use super::commands;
 use super::events::Event;
 use super::planning::{self, Trigger};
-use super::scheduler::{question_is_due, reminder_is_due};
+use super::scheduler::{nudge_is_due, question_is_due, reminder_is_due, running_block};
 use crate::platform::{ActivityProbe, ClickAction, Notification, Notifier};
 
 /// The longest a growing span stays unsaved, in seconds: what a crash can cost.
@@ -90,6 +90,8 @@ pub struct Engine<P, N, Tz: TimeZone> {
     last_asked: Option<i64>,
     /// When the user was last asked whether the workday has ended.
     last_asked_about_work: Option<i64>,
+    /// When the user was last reminded that it is bedtime, also before a restart.
+    last_bedtime_nudge: Option<i64>,
     /// The last day on which workdays that were left open on earlier days have been ended.
     workdays_checked_on: Option<NaiveDate>,
     /// What still needs a new plan. It stays until that is saved.
@@ -101,6 +103,7 @@ pub struct Engine<P, N, Tz: TimeZone> {
     day_failing: bool,
     workdays_failing: bool,
     planning_failing: bool,
+    announcing_failing: bool,
 }
 
 impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
@@ -123,6 +126,9 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             .work_mode_since()
             .context("looking up whether Work Mode is on")?
             .map(WorkMode::since);
+        let last_bedtime_nudge = db
+            .last_bedtime_nudge()
+            .context("looking up the last bedtime reminder")?;
 
         let interval_seconds = interval_seconds(&config);
         let mut spans =
@@ -154,6 +160,7 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             day_known: false,
             last_asked: None,
             last_asked_about_work: None,
+            last_bedtime_nudge,
             workdays_checked_on: None,
             plan_trigger: None,
             report_status: Box::new(|_| {}),
@@ -163,6 +170,7 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             day_failing: false,
             workdays_failing: false,
             planning_failing: false,
+            announcing_failing: false,
         };
         engine.forget_old_work_mode(now);
         engine.update_day(now);
@@ -440,7 +448,7 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
     }
 
     /// Takes one reading, saves if something changed or the last save is long enough ago, ends the
-    /// workday if it is time, and shows a question if one is due.
+    /// workday if it is time, and shows an announcement or a question if one is due.
     pub fn tick(&mut self, now: i64) {
         self.forget_old_work_mode(now);
         // Before the reading, which would still count as Work.
@@ -450,8 +458,99 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             self.save(now);
         }
         self.plan_if_needed(now);
+        self.announce(now);
         self.ask_if_still_working(now);
         self.ask_if_workday_ended(now);
+    }
+
+    /// Tells the user what to do now when a block has started, and reminds them of bedtime. In Work
+    /// Mode or while the PC is locked, that waits; then only what is going on by then is told.
+    fn announce(&mut self, now: i64) {
+        let result = self.try_announce(now);
+        if let Err(e) = &result
+            && !self.announcing_failing
+        {
+            // Once per streak: this runs every few seconds.
+            error!("could not announce what is planned now, will try again: {e}");
+        }
+        self.announcing_failing = result.is_err();
+    }
+
+    fn try_announce(&mut self, now: i64) -> Result<(), StorageError> {
+        if self.work_mode.is_some() {
+            return Ok(());
+        }
+        let date = self.day.date();
+        let plan = self.db.latest_plan(date)?;
+        let running = plan
+            .as_ref()
+            .and_then(|plan| Some((plan.version, running_block(&plan.blocks, now)?)));
+        let starts = running.is_some_and(|(_, block)| block.notified_at.is_none());
+        let [bedtime, last_call] = self.bedtime_nudges(date);
+        let times: Vec<i64> = [bedtime, last_call].into_iter().flatten().collect();
+        let is_bedtime = nudge_is_due(&times, self.last_bedtime_nudge, now);
+        if !(starts || is_bedtime) || self.is_locked(now) {
+            return Ok(());
+        }
+
+        // Remembered first: what can't be remembered would be shown again at every reading.
+        if let Some((version, block)) = running.filter(|_| starts) {
+            self.db
+                .mark_block_notified(date, version, block.start_at, now)?;
+        }
+        if is_bedtime {
+            self.db.record_bedtime_nudge(now)?;
+            self.last_bedtime_nudge = Some(now);
+        }
+
+        let planned = running.map(|(_, block)| {
+            let until = local_clock_time(block.end_at, &self.tz)
+                .map_or(String::new(), |time| format!(" until {time}"));
+            (block.kind.label(), until)
+        });
+        let (title, body, tag) = match planned {
+            // One notification for both, so that they don't contradict each other.
+            Some((name, until)) if is_bedtime => (
+                "Bedtime".to_owned(),
+                format!("{name} is still planned{until}."),
+                "bedtime",
+            ),
+            Some((name, until)) => (
+                format!("Now: {name}{until}"),
+                "Click to see today's plan.".to_owned(),
+                "block",
+            ),
+            None => {
+                let body = if last_call.is_some_and(|last_call| now >= last_call) {
+                    "This is the last reminder for today."
+                } else {
+                    "Time to stop for today."
+                };
+                ("Bedtime".to_owned(), body.to_owned(), "bedtime")
+            }
+        };
+        let announcement = Notification {
+            title,
+            body,
+            on_click: ClickAction::OpenToday,
+            tag: Some(tag),
+        };
+        match self.notifier.show(&announcement) {
+            Ok(()) => info!(
+                title = announcement.title,
+                body = announcement.body,
+                "told the user what is planned now"
+            ),
+            Err(e) => warn!("could not tell the user what is planned now: {e:#}"),
+        }
+        Ok(())
+    }
+
+    /// When to remind the user of bedtime on `date`, first and for the last time.
+    fn bedtime_nudges(&self, date: NaiveDate) -> [Option<i64>; 2] {
+        let settings = &self.config.settings;
+        [settings.bedtime, settings.bedtime_final_nudge]
+            .map(|time| moment_in_day(date, time, &self.tz, settings.day_boundary))
     }
 
     /// Makes a plan for a started day that has none, e.g. because the app was closed before it
@@ -2196,9 +2295,9 @@ mod tests {
         let mut engine = workday_since(clock(10, 0));
         new_prompts(&engine);
         engine.tick(clock(18, 0));
-        let shown = engine.notifier.shown.borrow();
+        let mut shown = engine.notifier.shown.take();
+        shown.retain(|shown| shown.title == "Has your workday ended?");
         assert_eq!(shown.len(), 1, "{shown:?}");
-        assert_eq!(shown[0].title, "Has your workday ended?");
         assert_eq!(shown[0].on_click, ClickAction::OpenEndWorkday);
         assert!(shown[0].tag.is_some());
     }
@@ -2316,9 +2415,8 @@ mod tests {
         engine.tick(clock(19, 30));
         new_prompts(&engine);
         engine.on_system_event(clock(22, 15), SystemEvent::Resume);
-        engine.tick(clock(22, 15));
+        assert_eq!(asked(&mut engine, clock(22, 15), clock(22, 20)), NOT_ASKED);
         assert_eq!(work_ended_at(&engine), Some(clock(21, 0)));
-        assert_eq!(new_prompts(&engine), 0);
     }
 
     #[test]
@@ -2782,5 +2880,352 @@ mod tests {
         assert_eq!((plan.version, plan.reason), (2, PlanReason::Manual));
         drop(db);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Takes everything shown since the last call. Returns the starts of blocks and the bedtime
+    /// reminders, as `title` or `title: body`.
+    fn announcements(engine: &TestEngine) -> Vec<String> {
+        let shown = engine.notifier.shown.take().into_iter();
+        shown
+            .filter_map(|shown| match shown.tag {
+                Some("block") => Some(shown.title),
+                Some("bedtime") => Some(format!("{}: {}", shown.title, shown.body)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ticks every minute from `from` up to, not including, `to`. Returns what was announced, with
+    /// the time in front.
+    fn announced(engine: &mut TestEngine, from: i64, to: i64) -> Vec<String> {
+        engine.notifier.shown.borrow_mut().clear();
+        let mut all = Vec::new();
+        for now in (from..to).step_by(60) {
+            engine.tick(now);
+            let time = local_clock_time(now, &tz()).unwrap();
+            let new = announcements(engine).into_iter();
+            all.extend(new.map(|text| format!("{time} {text}")));
+        }
+        all
+    }
+
+    const NOTHING: [&str; 0] = [];
+    const BEDTIME: &str = "23:30 Bedtime: Time to stop for today.";
+    const LAST_REMINDER: &str = "00:00 Bedtime: This is the last reminder for today.";
+
+    /// Makes marking a block as announced fail.
+    const NO_MARKS: &str = "CREATE TRIGGER no_marks BEFORE UPDATE ON plan_block
+                            BEGIN SELECT RAISE(ABORT, 'no'); END;";
+
+    #[test]
+    fn every_block_of_the_evening_is_announced_when_it_starts_and_then_it_is_bedtime() {
+        let mut engine = evening_since(monday(18, 30));
+        assert_eq!(
+            announced(&mut engine, monday(18, 30), monday(33, 0)),
+            [
+                "18:30 Now: English until 19:00",
+                "19:00 Now: LeetCode until 20:00",
+                "20:00 Now: Dinner until 21:00",
+                "21:00 Now: Games until 22:00",
+                "22:00 Now: Projects until 23:30",
+                BEDTIME,
+                LAST_REMINDER,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_block_is_announced_at_the_first_reading_after_its_start() {
+        let mut engine = evening_since(monday(18, 30));
+        run_ticks(&mut engine, monday(18, 31), monday(19, 0));
+        announcements(&engine);
+        engine.tick(monday(19, 0) - 1);
+        assert_eq!(announcements(&engine), NOTHING);
+        engine.tick(monday(19, 0) + 1);
+        assert_eq!(announcements(&engine), ["Now: LeetCode until 20:00"]);
+        run_ticks(&mut engine, monday(19, 0) + 3, monday(19, 5));
+        assert_eq!(announcements(&engine), NOTHING);
+    }
+
+    #[test]
+    fn free_time_is_not_announced() {
+        let mut engine = workday_since(clock(9, 0));
+        assert_eq!(
+            announced(&mut engine, clock(9, 1), clock(14, 0)),
+            [
+                "11:00 Now: Work until 12:30",
+                "12:30 Now: Lunch until 13:30",
+                "13:30 Now: Work until 18:00",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_announcement_opens_today_and_replaces_the_last_one_of_its_kind() {
+        let mut engine = evening_since(monday(18, 30));
+        engine.notifier.shown.borrow_mut().clear();
+        engine.tick(monday(18, 31));
+        engine.tick(monday(23, 30));
+        let shown = engine.notifier.shown.borrow();
+        let tags: Vec<_> = shown.iter().map(|shown| shown.tag).collect();
+        assert_eq!(tags, [Some("block"), Some("bedtime")]);
+        assert!(shown.iter().all(|s| s.on_click == ClickAction::OpenToday));
+        assert_eq!(shown[0].body, "Click to see today's plan.");
+    }
+
+    #[test]
+    fn a_new_plan_does_not_announce_the_running_block_again() {
+        let mut engine = evening_since(monday(18, 30));
+        announced(&mut engine, monday(18, 31), monday(19, 10));
+        engine.replan(monday(19, 10));
+        engine.reload(Config::built_in(), monday(19, 11));
+        assert_eq!(reasons(&engine).len(), 3);
+        assert_eq!(
+            announced(&mut engine, monday(19, 11), monday(20, 1)),
+            ["20:00 Now: Dinner until 21:00"]
+        );
+    }
+
+    #[test]
+    fn a_new_plan_announces_its_own_blocks_at_their_times() {
+        let mut engine = workday_since(monday(17, 0));
+        announced(&mut engine, monday(17, 1), monday(17, 10));
+        engine.db.add_command(monday(17, 10), &END_WORKDAY).unwrap();
+        engine.run_commands(|| monday(17, 10));
+        let blocks = blocks_on(&engine, monday_date());
+        // Free until the next quarter hour, and then a task that was not in the old plan.
+        assert_eq!(blocks[1], "17:10-17:15 free");
+        let seen = announced(&mut engine, monday(17, 10), monday(17, 30));
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].starts_with("17:15 Now: "), "{seen:?}");
+    }
+
+    #[test]
+    fn a_restart_does_not_announce_the_running_block_again() {
+        let mut first = evening_since(monday(18, 30));
+        announced(&mut first, monday(18, 31), monday(19, 10));
+        first.stop(monday(19, 10));
+        let mut second = engine_with(first.db, monday(19, 20));
+        assert_eq!(
+            announced(&mut second, monday(19, 20), monday(20, 1)),
+            ["20:00 Now: Dinner until 21:00"]
+        );
+    }
+
+    #[test]
+    fn waking_up_announces_only_the_block_that_is_going_on_and_only_once() {
+        let mut engine = evening_since(monday(18, 30));
+        announced(&mut engine, monday(18, 31), monday(18, 40));
+        engine.on_system_event(monday(18, 40), SystemEvent::Suspend);
+        engine.on_system_event(monday(21, 20), SystemEvent::Resume);
+        engine.on_system_event(monday(21, 20), SystemEvent::Unlock);
+        assert_eq!(
+            announced(&mut engine, monday(21, 20), monday(21, 59)),
+            ["21:20 Now: Games until 22:00"]
+        );
+    }
+
+    #[test]
+    fn after_a_night_off_nothing_from_yesterday_is_announced() {
+        let mut engine = evening_since(monday(18, 30));
+        announced(&mut engine, monday(18, 31), monday(18, 40));
+        let seen = announced(&mut engine, monday(28, 0), monday(33, 0));
+        assert_eq!(seen, NOTHING);
+    }
+
+    #[test]
+    fn work_mode_puts_announcements_off_until_it_is_turned_off() {
+        let mut engine = evening_since(monday(19, 15));
+        engine.set_work_mode(monday(19, 15), true);
+        assert_eq!(
+            announced(&mut engine, monday(19, 16), monday(20, 30)),
+            NOTHING
+        );
+        engine.set_work_mode(monday(20, 30), false);
+        assert_eq!(announcements(&engine), ["Now: Dinner until 21:00"]);
+        assert_eq!(
+            announced(&mut engine, monday(20, 31), monday(21, 30)),
+            ["21:00 Now: Games until 22:00"]
+        );
+    }
+
+    #[test]
+    fn work_mode_puts_the_bedtime_reminders_off_too() {
+        let mut engine = evening_since(monday(18, 30));
+        engine.set_work_mode(monday(23, 0), true);
+        assert_eq!(
+            announced(&mut engine, monday(23, 1), monday(24, 20)),
+            NOTHING
+        );
+        engine.set_work_mode(monday(24, 20), false);
+        assert_eq!(
+            announcements(&engine),
+            ["Bedtime: This is the last reminder for today."]
+        );
+        assert_eq!(
+            announced(&mut engine, monday(24, 21), monday(25, 0)),
+            NOTHING
+        );
+    }
+
+    #[test]
+    fn a_locked_pc_puts_announcements_off_until_the_unlock() {
+        let mut engine = evening_since(monday(18, 30));
+        engine.probe.locked = true;
+        assert_eq!(
+            announced(&mut engine, monday(18, 31), monday(21, 20)),
+            NOTHING
+        );
+        engine.probe.locked = false;
+        assert_eq!(
+            announced(&mut engine, monday(21, 20), monday(21, 59)),
+            ["21:20 Now: Games until 22:00"]
+        );
+        engine.probe.locked = true;
+        assert_eq!(
+            announced(&mut engine, monday(21, 59), monday(23, 45)),
+            NOTHING
+        );
+        engine.probe.locked = false;
+        assert_eq!(
+            announced(&mut engine, monday(23, 45), monday(24, 1)),
+            ["23:45 Bedtime: Time to stop for today.", LAST_REMINDER]
+        );
+    }
+
+    #[test]
+    fn a_pc_that_slept_through_bedtime_gets_one_reminder_and_none_the_next_morning() {
+        let mut late = evening_since(monday(18, 30));
+        announced(&mut late, monday(18, 31), monday(18, 40));
+        assert_eq!(
+            announced(&mut late, monday(24, 30), monday(25, 30)),
+            ["00:30 Bedtime: This is the last reminder for today."]
+        );
+        let mut morning = evening_since(monday(18, 30));
+        announced(&mut morning, monday(18, 31), monday(18, 40));
+        assert_eq!(
+            announced(&mut morning, monday(32, 0), monday(34, 0)),
+            NOTHING
+        );
+    }
+
+    #[test]
+    fn a_restart_does_not_repeat_a_bedtime_reminder() {
+        let mut first = engine(monday(23, 0));
+        assert_eq!(
+            announced(&mut first, monday(23, 0), monday(23, 40)),
+            [BEDTIME]
+        );
+        first.stop(monday(23, 40));
+        let mut second = engine_with(first.db, monday(23, 41));
+        assert_eq!(
+            announced(&mut second, monday(23, 41), monday(24, 10)),
+            [LAST_REMINDER]
+        );
+        second.stop(monday(24, 10));
+        let mut third = engine_with(second.db, monday(24, 11));
+        assert_eq!(
+            announced(&mut third, monday(24, 11), monday(25, 0)),
+            NOTHING
+        );
+    }
+
+    #[test]
+    fn bedtime_comes_every_day_whatever_kind_of_day_it_is() {
+        let mut engine = engine(monday(22, 0));
+        // Not started.
+        assert_eq!(
+            announced(&mut engine, monday(22, 0), monday(25, 0)),
+            [BEDTIME, LAST_REMINDER]
+        );
+        let day = 24 * HOUR;
+        start_the_day(&mut engine, DayType::DayOff, monday(22, 0) + day);
+        assert_eq!(
+            announced(&mut engine, monday(22, 1) + day, monday(25, 0) + day),
+            [BEDTIME, LAST_REMINDER]
+        );
+    }
+
+    #[test]
+    fn the_times_of_the_bedtime_reminders_come_from_the_config() {
+        let mut config = Config::built_in();
+        config.settings.bedtime = ClockTime::parse("22:45").unwrap();
+        config.settings.bedtime_final_nudge = ClockTime::parse("23:15").unwrap();
+        let mut engine = engine(monday(22, 0));
+        engine.reload(config, monday(22, 0));
+        assert_eq!(
+            announced(&mut engine, monday(22, 1), monday(25, 0)),
+            [
+                "22:45 Bedtime: Time to stop for today.",
+                "23:15 Bedtime: This is the last reminder for today.",
+            ]
+        );
+    }
+
+    #[test]
+    fn bedtime_and_a_task_after_it_come_as_one_notification() {
+        let mut engine = evening_since(monday(19, 15));
+        engine.set_work_mode(monday(19, 15), true);
+        engine.set_work_mode(monday(20, 30), false);
+        assert_eq!(
+            blocks_on(&engine, monday_date()).last().unwrap(),
+            "23:30-00:00 LeetCode"
+        );
+        assert_eq!(
+            announced(&mut engine, monday(22, 0), monday(25, 0)),
+            [
+                "22:00 Now: Projects until 23:30",
+                "23:30 Bedtime: LeetCode is still planned until 00:00.",
+                LAST_REMINDER,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_announcement_that_cannot_be_shown_is_not_repeated() {
+        let mut engine = evening_since(monday(18, 30));
+        engine.notifier.broken = true;
+        assert_eq!(
+            announced(&mut engine, monday(18, 31), monday(19, 10)),
+            [
+                "18:31 Now: English until 19:00",
+                "19:00 Now: LeetCode until 20:00"
+            ]
+        );
+        assert_eq!(
+            announced(&mut engine, monday(23, 0), monday(23, 50)),
+            ["23:00 Now: Projects until 23:30", BEDTIME]
+        );
+    }
+
+    #[test]
+    fn a_block_whose_mark_cannot_be_saved_is_announced_once_that_works_again() {
+        let mut engine = evening_since(monday(18, 30));
+        engine.db.connection().execute_batch(NO_MARKS).unwrap();
+        assert_eq!(
+            announced(&mut engine, monday(18, 31), monday(18, 40)),
+            NOTHING
+        );
+        let drop = "DROP TRIGGER no_marks";
+        engine.db.connection().execute_batch(drop).unwrap();
+        assert_eq!(
+            announced(&mut engine, monday(18, 40), monday(18, 50)),
+            ["18:40 Now: English until 19:00"]
+        );
+    }
+
+    #[test]
+    fn a_bedtime_reminder_that_cannot_be_saved_comes_once_that_works_again() {
+        let mut engine = engine(monday(23, 0));
+        set_read_only(&engine, true);
+        assert_eq!(
+            announced(&mut engine, monday(23, 0), monday(23, 40)),
+            NOTHING
+        );
+        set_read_only(&engine, false);
+        assert_eq!(
+            announced(&mut engine, monday(23, 40), monday(23, 50)),
+            ["23:40 Bedtime: Time to stop for today."]
+        );
     }
 }

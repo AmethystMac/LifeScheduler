@@ -41,6 +41,24 @@ pub enum BlockKind {
     Free,
 }
 
+impl BlockKind {
+    /// What to call the block when talking to the user, e.g. "Dinner".
+    pub fn label(&self) -> String {
+        match self {
+            // The name of its key in the config, which is usually in lower case.
+            Self::Fixed(name) => {
+                let mut chars = name.chars();
+                chars.next().map_or(String::new(), |first| {
+                    first.to_uppercase().chain(chars).collect()
+                })
+            }
+            Self::Allowance(category) | Self::Task(category) => category.clone(),
+            Self::Work => "Work".to_owned(),
+            Self::Free => "Free".to_owned(),
+        }
+    }
+}
+
 /// A task without a time of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnytimeBlock {
@@ -94,5 +112,27 @@ impl fmt::Display for Block {
             BlockKind::Free => "free",
         };
         write!(f, "{}-{} {name}", self.from, self.until)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_is_called_what_the_user_calls_it() {
+        let label = |kind: BlockKind| kind.label();
+        assert_eq!(label(BlockKind::Fixed("dinner".to_owned())), "Dinner");
+        assert_eq!(label(BlockKind::Task("LeetCode".to_owned())), "LeetCode");
+        assert_eq!(label(BlockKind::Allowance("Games".to_owned())), "Games");
+        assert_eq!(label(BlockKind::Work), "Work");
+        assert_eq!(label(BlockKind::Free), "Free");
+    }
+
+    #[test]
+    fn a_category_is_written_as_in_the_config_and_a_strange_name_is_no_problem() {
+        assert_eq!(BlockKind::Task("vim".to_owned()).label(), "vim");
+        assert_eq!(BlockKind::Fixed("éclair".to_owned()).label(), "Éclair");
+        assert_eq!(BlockKind::Fixed(String::new()).label(), "");
     }
 }

@@ -1,4 +1,7 @@
-//! Decides when something that repeats is due.
+//! Decides when something is due that the user should be told or asked.
+
+use lifescheduler_core::planner::BlockKind;
+use lifescheduler_storage::StoredBlock;
 
 /// Whether a reminder that comes every `every_minutes` after `start` is due at `now`, if the last
 /// one was shown at `last` (`start` if there was none). Ones that were missed count as one. Zero
@@ -15,6 +18,21 @@ pub fn reminder_is_due(start: i64, every_minutes: u32, last: i64, now: i64) -> b
 /// minutes means that it comes only once. Times are UTC Unix seconds.
 pub fn question_is_due(first: i64, every_minutes: u32, last: i64, now: i64) -> bool {
     now >= first && (last < first || reminder_is_due(first, every_minutes, last, now))
+}
+
+/// The block that is going on at `now`, unless there is nothing to do in it.
+pub fn running_block(blocks: &[StoredBlock], now: i64) -> Option<&StoredBlock> {
+    blocks
+        .iter()
+        .find(|block| block.start_at <= now && now < block.end_at)
+        .filter(|block| block.kind != BlockKind::Free)
+}
+
+/// Whether one of the reminders at `times` is due at `now`, if the last one was shown at `last`.
+/// Ones that were missed count as one.
+pub fn nudge_is_due(times: &[i64], last: Option<i64>, now: i64) -> bool {
+    let latest = times.iter().filter(|&&time| time <= now).max();
+    latest.is_some_and(|&time| last.is_none_or(|last| last < time))
 }
 
 #[cfg(test)]
@@ -104,5 +122,67 @@ mod tests {
         assert!(!reminder_is_due(START, 60, START, START - 200 * MINUTE));
         let last = START + 120 * MINUTE;
         assert!(!reminder_is_due(START, 60, last, START + 70 * MINUTE));
+    }
+
+    fn block(start_at: i64, end_at: i64, kind: BlockKind) -> StoredBlock {
+        StoredBlock {
+            start_at,
+            end_at,
+            kind,
+            notified_at: None,
+        }
+    }
+
+    #[test]
+    fn a_block_runs_from_its_start_until_just_before_its_end() {
+        let task = |name: &str| BlockKind::Task(name.to_owned());
+        let blocks = [block(100, 200, task("A")), block(200, 300, task("B"))];
+        let running = |now| running_block(&blocks, now).map(|block| block.start_at);
+        assert_eq!(running(99), None);
+        assert_eq!(running(100), Some(100));
+        assert_eq!(running(199), Some(100));
+        assert_eq!(running(200), Some(200));
+        assert_eq!(running(300), None);
+    }
+
+    #[test]
+    fn there_is_nothing_to_do_in_a_free_block() {
+        let blocks = [
+            block(100, 200, BlockKind::Free),
+            block(200, 300, BlockKind::Work),
+        ];
+        assert_eq!(running_block(&blocks, 150), None);
+        assert_eq!(running_block(&blocks, 200), Some(&blocks[1]));
+    }
+
+    #[test]
+    fn a_nudge_comes_once_at_each_of_its_times() {
+        let mut last = None;
+        let mut shown = Vec::new();
+        for now in 0..500 {
+            if nudge_is_due(&[100, 300], last, now) {
+                last = Some(now);
+                shown.push(now);
+            }
+        }
+        assert_eq!(shown, [100, 300]);
+    }
+
+    #[test]
+    fn missed_nudges_come_as_one() {
+        assert!(nudge_is_due(&[100, 300], Some(50), 400));
+        assert!(!nudge_is_due(&[100, 300], Some(400), 402));
+        assert!(nudge_is_due(&[100, 300], Some(299), 300));
+    }
+
+    #[test]
+    fn the_order_of_the_times_does_not_matter() {
+        assert!(nudge_is_due(&[300, 100], Some(100), 300));
+        assert!(!nudge_is_due(&[300, 100], Some(100), 299));
+    }
+
+    #[test]
+    fn a_clock_that_was_set_back_does_not_nudge_again() {
+        assert!(!nudge_is_due(&[100, 300], Some(310), 305));
     }
 }

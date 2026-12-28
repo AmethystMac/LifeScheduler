@@ -57,17 +57,16 @@ struct Row {
 
 fn rows<Tz: TimeZone>(plan: &StoredPlan, now: i64, tz: &Tz, colors: &CategoryColors) -> Vec<Row> {
     let row = |block: &StoredBlock| {
-        let (name, kind, color) = match &block.kind {
-            BlockKind::Task(name) => (name.clone(), Some("task"), colors.of(name)),
-            BlockKind::Allowance(name) => (name.clone(), Some("allowance"), colors.of(name)),
-            BlockKind::Fixed(name) => (capitalised(name), Some("fixed"), NO_COLOR),
-            BlockKind::Work => ("Work".to_owned(), None, NO_COLOR),
-            BlockKind::Free => ("Free".to_owned(), None, NO_COLOR),
+        let (kind, color) = match &block.kind {
+            BlockKind::Task(name) => (Some("task"), colors.of(name)),
+            BlockKind::Allowance(name) => (Some("allowance"), colors.of(name)),
+            BlockKind::Fixed(_) => (Some("fixed"), NO_COLOR),
+            BlockKind::Work | BlockKind::Free => (None, NO_COLOR),
         };
         let (from, until) = (time_text(block.start_at, tz), time_text(block.end_at, tz));
         Row {
             time: format!("{from}–{until}"),
-            name,
+            name: block.kind.label(),
             kind,
             color,
             when: if block.end_at <= now {
@@ -80,14 +79,6 @@ fn rows<Tz: TimeZone>(plan: &StoredPlan, now: i64, tz: &Tz, colors: &CategoryCol
         }
     };
     plan.blocks.iter().map(row).collect()
-}
-
-/// Fixed blocks have the name of their key in the config, which is usually in lower case.
-fn capitalised(name: &str) -> String {
-    let mut chars = name.chars();
-    chars.next().map_or(String::new(), |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
 }
 
 /// Draws the plan as it looks at `now`.

@@ -6,7 +6,8 @@ use chrono::NaiveDate;
 use lifescheduler_core::day::DayType;
 use lifescheduler_storage::{Db, StoredDay};
 
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
+    "bedtime_nudge",
     "command",
     "daily_summary",
     "day",
@@ -47,7 +48,7 @@ fn temp_dir(test: &str) -> PathBuf {
 fn migration_creates_every_table_and_sets_the_version() {
     let db = Db::open_in_memory().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 6);
 }
 
 #[test]
@@ -61,7 +62,7 @@ fn migrating_twice_changes_nothing() {
         .unwrap();
     db.migrate().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 6);
     let rows: i64 = db
         .connection()
         .query_row("SELECT COUNT(*) FROM system_event", [], |r| r.get(0))
@@ -81,12 +82,40 @@ fn version_1_database_is_upgraded_and_keeps_its_rows() {
         raw.execute(INSERT_SPAN, []).unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 6);
     let rows: i64 = db
         .connection()
         .query_row("SELECT COUNT(*) FROM span", [], |r| r.get(0))
         .unwrap();
     assert_eq!(rows, 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn version_5_database_gets_the_bedtime_reminders_and_keeps_its_rows() {
+    let dir = temp_dir("nudges");
+    let path = dir.join("data.db");
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        for sql in [
+            include_str!("../src/sql/0001_init.sql"),
+            include_str!("../src/sql/0002_span_start_unique.sql"),
+            include_str!("../src/sql/0003_day_priority.sql"),
+            include_str!("../src/sql/0004_workday.sql"),
+            include_str!("../src/sql/0005_plan_anytime.sql"),
+            INSERT_SPAN,
+        ] {
+            raw.execute_batch(sql).unwrap();
+        }
+        raw.pragma_update(None, "user_version", 5).unwrap();
+    }
+    let mut db = Db::open(&path).unwrap();
+    assert_eq!(table_names(&db), TABLES);
+    let date = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+    assert_eq!(db.spans_on(date).unwrap().len(), 1);
+    db.record_bedtime_nudge(100).unwrap();
+    assert_eq!(db.last_bedtime_nudge().unwrap(), Some(100));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -214,7 +243,7 @@ fn file_database_uses_wal_and_survives_reopening() {
         assert_eq!(mode.to_lowercase(), "wal");
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 6);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
