@@ -7,6 +7,7 @@ mod events;
 mod migrations;
 mod nudges;
 mod plans;
+mod retention;
 mod spans;
 mod work_mode;
 
@@ -20,6 +21,7 @@ pub use days::StoredDay;
 pub use events::SystemEvent;
 pub use migrations::SCHEMA_VERSION;
 pub use plans::{StoredBlock, StoredPlan};
+pub use retention::{COMMAND_RETENTION_DAYS, CleanedUp, RAW_RETENTION_DAYS};
 pub use spans::{AppTotal, CategoryTotal, TitleTotal};
 
 /// How long a write waits for the other process (daemon or UI) to release the database.

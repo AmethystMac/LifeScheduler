@@ -13,7 +13,9 @@ use lifescheduler_core::day::DayState;
 use lifescheduler_core::planner::{Block, PlanReason};
 use lifescheduler_core::spans::{Span, SpanBuilder};
 use lifescheduler_core::time::{local_clock_time, logical_date, moment_in_day};
-use lifescheduler_storage::{Command, Db, PendingCommand, StorageError, StoredDay, SystemEvent};
+use lifescheduler_storage::{
+    CleanedUp, Command, Db, PendingCommand, StorageError, StoredDay, SystemEvent,
+};
 use tracing::{error, info, warn};
 
 use super::commands;
@@ -94,6 +96,8 @@ pub struct Engine<P, N, Tz: TimeZone> {
     last_bedtime_nudge: Option<i64>,
     /// The last day on which workdays that were left open on earlier days have been ended.
     workdays_checked_on: Option<NaiveDate>,
+    /// The last day on which old data was cleaned up, or at least tried to be.
+    cleaned_up_on: Option<NaiveDate>,
     /// What still needs a new plan. It stays until that is saved.
     plan_trigger: Option<Trigger>,
     report_status: Box<dyn Fn(Status) + Send>,
@@ -162,6 +166,7 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             last_asked_about_work: None,
             last_bedtime_nudge,
             workdays_checked_on: None,
+            cleaned_up_on: None,
             plan_trigger: None,
             report_status: Box::new(|_| {}),
             reported_status: None,
@@ -448,7 +453,8 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
     }
 
     /// Takes one reading, saves if something changed or the last save is long enough ago, ends the
-    /// workday if it is time, and shows an announcement or a question if one is due.
+    /// workday if it is time, and shows an announcement or a question if one is due. The first
+    /// reading of a day also cleans up old data.
     pub fn tick(&mut self, now: i64) {
         self.forget_old_work_mode(now);
         // Before the reading, which would still count as Work.
@@ -461,6 +467,25 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
         self.announce(now);
         self.ask_if_still_working(now);
         self.ask_if_workday_ended(now);
+        // Last, when time off that ended with this reading is saved.
+        self.clean_up_once_a_day(now);
+    }
+
+    /// Adds up the details that are too old to keep and deletes them. If that fails, the next day
+    /// is soon enough to try again.
+    fn clean_up_once_a_day(&mut self, now: i64) {
+        let today = self.day.date();
+        if self.cleaned_up_on == Some(today) {
+            return;
+        }
+        self.cleaned_up_on = Some(today);
+        match self.db.clean_up(today, now) {
+            Ok(deleted) if deleted == CleanedUp::default() => {}
+            Ok(CleanedUp { spans, commands }) => {
+                info!(spans, commands, "old data cleaned up");
+            }
+            Err(e) => error!("could not clean up old data, will try again tomorrow: {e}"),
+        }
     }
 
     /// Tells the user what to do now when a block has started, and reminds them of bedtime. In Work
@@ -938,7 +963,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use chrono::{FixedOffset, NaiveDate};
+    use chrono::{FixedOffset, NaiveDate, TimeDelta};
     use lifescheduler_core::activity::{AWAY, ActivityState, WORK};
     use lifescheduler_core::classify::UNCATEGORIZED;
     use lifescheduler_core::config::DEFAULT_CONFIG_TOML;
@@ -3227,5 +3252,102 @@ mod tests {
             announced(&mut engine, monday(23, 40), monday(23, 50)),
             ["23:40 Bedtime: Time to stop for today."]
         );
+    }
+
+    /// One minute of coding, `days` days before today.
+    fn old_span(days: i64) -> Span {
+        let start_at = eight_pm() - days * 24 * HOUR;
+        Span {
+            logical_date: days_ago(days),
+            start_at,
+            end_at: start_at + MINUTE,
+            state: ActivityState::Active,
+            category: PROJECTS.to_owned(),
+            exe: Some("Code.exe".to_owned()),
+            title: Some("main.rs".to_owned()),
+            rule: None,
+        }
+    }
+
+    fn days_ago(days: i64) -> NaiveDate {
+        today() - TimeDelta::days(days)
+    }
+
+    /// The seconds of `category` in the daily totals.
+    fn summed_up(engine: &TestEngine, category: &str) -> i64 {
+        let sql = "SELECT IFNULL(SUM(seconds), 0) FROM daily_summary WHERE category = ?1";
+        engine
+            .db
+            .connection()
+            .query_row(sql, [category], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn old_spans_are_summed_up_right_after_the_start() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.save_spans(&[old_span(91), old_span(90)]).unwrap();
+        let t0 = eight_pm();
+        let mut engine = engine_with(db, t0);
+        engine.tick(t0);
+        assert_eq!(summed_up(&engine, PROJECTS), MINUTE);
+        assert_eq!(engine.db.spans_on(days_ago(91)).unwrap(), []);
+        assert_eq!(engine.db.spans_on(days_ago(90)).unwrap()[0], old_span(90));
+    }
+
+    #[test]
+    fn old_spans_are_summed_up_once_a_day_when_the_new_day_begins() {
+        let boundary = eight_pm() + 8 * HOUR;
+        let mut engine = engine(boundary - 20);
+        engine.tick(boundary - 20);
+        // One gets too old when the day changes. The other one already is, but comes after the
+        // clean-up of today.
+        engine
+            .db
+            .save_spans(&[old_span(90), old_span(200)])
+            .unwrap();
+        run_ticks(&mut engine, boundary - 18, boundary);
+        assert_eq!(summed_up(&engine, PROJECTS), 0);
+        engine.tick(boundary);
+        assert_eq!(summed_up(&engine, PROJECTS), 2 * MINUTE);
+    }
+
+    #[test]
+    fn time_off_that_is_too_old_already_is_summed_up_as_well() {
+        let t0 = eight_pm();
+        let mut db = Db::open_in_memory().unwrap();
+        db.save_spans(&[old_span(100)]).unwrap();
+        let mut engine = engine_with(db, t0);
+        engine.tick(t0);
+
+        let old = summed_up(&engine, DEVICE_OFF);
+        let kept: i64 = (0..=90)
+            .flat_map(|days| engine.db.category_totals(days_ago(days)).unwrap())
+            .filter(|total| total.category == DEVICE_OFF)
+            .map(|total| total.seconds)
+            .sum();
+        assert!(old > 0 && kept > 0, "{old} s and {kept} s");
+        assert_eq!(old + kept, 100 * 24 * HOUR - MINUTE);
+        assert_eq!(engine.db.spans_on(days_ago(91)).unwrap(), []);
+    }
+
+    #[test]
+    fn a_failed_clean_up_does_not_stop_the_tracking_and_is_tried_again_the_next_day() {
+        let t0 = eight_pm();
+        let mut db = Db::open_in_memory().unwrap();
+        db.save_spans(&[old_span(200)]).unwrap();
+        let no_totals = "CREATE TRIGGER no_totals BEFORE INSERT ON daily_summary
+                         BEGIN SELECT RAISE(ABORT, 'no'); END";
+        db.connection().execute_batch(no_totals).unwrap();
+        let mut engine = engine_with(db, t0);
+        run_ticks(&mut engine, t0, t0 + 62);
+        assert_eq!(saved_since(&engine, t0).last(), Some(&row(0, 60, PROJECTS)));
+        assert_eq!(engine.db.spans_on(days_ago(200)).unwrap()[0], old_span(200));
+
+        let drop = "DROP TRIGGER no_totals";
+        engine.db.connection().execute_batch(drop).unwrap();
+        engine.tick(t0 + 8 * HOUR);
+        assert_eq!(summed_up(&engine, PROJECTS), MINUTE);
+        assert_eq!(engine.db.spans_on(days_ago(200)).unwrap(), []);
     }
 }

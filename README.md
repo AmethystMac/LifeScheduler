@@ -44,7 +44,7 @@ On first run the app creates `%APPDATA%\LifeScheduler\` with:
 | File | Contents |
 |---|---|
 | `config.toml` | Categories, rules, targets and day templates. Edit it by hand. |
-| `data.db` | SQLite database (WAL mode) with your tracked time, including window titles. |
+| `data.db` | SQLite database (WAL mode) with your tracked time, including window titles. After 90 days, only the time per day, category and app is kept. |
 | `icon.png` | The icon shown on notifications, written again on every start. |
 | `window.toml` | Page, size and position of the window and the *Whole day* switch, written by the app. Delete it to go back to the defaults. |
 | `logs\lifescheduler.YYYY-MM-DD.log` | Daily log files; the last 14 are kept. |
