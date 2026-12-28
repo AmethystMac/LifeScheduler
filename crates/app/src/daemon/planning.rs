@@ -72,6 +72,7 @@ pub fn make_plan<Tz: TimeZone>(
                 start_at: moment(block.from)?,
                 end_at: moment(block.until)?,
                 kind: block.kind.clone(),
+                notified_at: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

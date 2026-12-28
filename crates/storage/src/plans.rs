@@ -29,11 +29,16 @@ pub struct StoredBlock {
     pub start_at: i64,
     pub end_at: i64,
     pub kind: BlockKind,
+    /// When the user was told that it starts, or `None` if they weren't yet.
+    pub notified_at: Option<i64>,
 }
 
 impl Db {
     /// Saves a plan for this logical date as its next version, and returns that. Either all of it
     /// is saved or nothing.
+    ///
+    /// A block that was announced in an earlier version of the day (same start, kind and category)
+    /// stays announced, because a new plan repeats the blocks that are past or still going on.
     pub fn save_plan(
         &mut self,
         date: NaiveDate,
@@ -57,8 +62,11 @@ impl Db {
         for block in blocks {
             let (kind, category) = kind_to_text(&block.kind);
             tx.prepare_cached(
-                "INSERT INTO plan_block (logical_date, version, start_at, end_at, category, kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO plan_block
+                     (logical_date, version, start_at, end_at, category, kind, notified_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, (
+                     SELECT MIN(notified_at) FROM plan_block
+                     WHERE logical_date = ?1 AND start_at = ?3 AND category = ?5 AND kind = ?6)))",
             )?
             .execute(params![
                 date,
@@ -66,7 +74,8 @@ impl Db {
                 block.start_at,
                 block.end_at,
                 category,
-                kind
+                kind,
+                block.notified_at
             ])?;
         }
         for task in anytime {
@@ -101,9 +110,27 @@ impl Db {
         }))
     }
 
+    /// Remembers that the user was told at `at` that the block of this plan version with this start
+    /// begins. The first time counts. Returns whether it was set now: `false` if it was set before
+    /// or there is no such block.
+    pub fn mark_block_notified(
+        &mut self,
+        date: NaiveDate,
+        version: u32,
+        start_at: i64,
+        at: i64,
+    ) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE plan_block SET notified_at = ?4
+             WHERE logical_date = ?1 AND version = ?2 AND start_at = ?3 AND notified_at IS NULL",
+            params![date.to_string(), version, start_at, at],
+        )?;
+        Ok(changed > 0)
+    }
+
     fn plan_blocks(&self, date: &str, version: u32) -> Result<Vec<StoredBlock>, StorageError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT start_at, end_at, kind, category FROM plan_block
+            "SELECT start_at, end_at, kind, category, notified_at FROM plan_block
              WHERE logical_date = ?1 AND version = ?2 ORDER BY start_at",
         )?;
         let mut rows = stmt.query(params![date, version])?;
@@ -113,6 +140,7 @@ impl Db {
                 start_at: row.get(0)?,
                 end_at: row.get(1)?,
                 kind: kind_from_text(row.get(2)?, row.get(3)?)?,
+                notified_at: row.get(4)?,
             });
         }
         Ok(blocks)

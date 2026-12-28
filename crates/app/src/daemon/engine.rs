@@ -2713,6 +2713,22 @@ mod tests {
     }
 
     #[test]
+    fn a_running_block_that_was_announced_stays_announced_in_a_new_plan() {
+        let mut engine = engine(monday(18, 0));
+        start_the_day(&mut engine, DayType::Weekend, monday(18, 30));
+        let marked = engine
+            .db
+            .mark_block_notified(monday_date(), 1, monday(18, 30), monday(18, 30) + 2)
+            .unwrap();
+        assert!(marked);
+        engine.replan(monday(18, 40));
+        let plan = engine.db.latest_plan(monday_date()).unwrap().unwrap();
+        assert_eq!(plan.version, 2);
+        assert_eq!(plan.blocks[0].notified_at, Some(monday(18, 30) + 2));
+        assert!(plan.blocks[1..].iter().all(|b| b.notified_at.is_none()));
+    }
+
+    #[test]
     fn a_day_off_keeps_its_task_in_a_new_plan() {
         let mut engine = engine(monday(9, 0));
         start_the_day(&mut engine, DayType::DayOff, monday(9, 0));
