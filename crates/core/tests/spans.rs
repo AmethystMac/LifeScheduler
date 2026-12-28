@@ -561,14 +561,15 @@ fn nothing_is_open_before_the_first_sample_after_an_earlier_run() {
     assert_eq!(b.finish(), None);
 }
 
-/// The default config with one more rule: Notion belongs to Projects.
-fn config_with_notion() -> Config {
-    let rule = "\n[[rule]]\nname = \"Notion\"\ncategory = \"Projects\"\nexe = [\"Notion.exe\"]\n";
+/// The default config with one more rule: Obsidian belongs to Projects.
+fn config_with_obsidian() -> Config {
+    let rule =
+        "\n[[rule]]\nname = \"Obsidian\"\ncategory = \"Projects\"\nexe = [\"Obsidian.exe\"]\n";
     Config::from_toml_str(&format!("{DEFAULT_CONFIG_TOML}{rule}")).expect("a valid config")
 }
 
-fn notion(category: &'static str, rule: Option<&'static str>) -> Scene {
-    let mut scene = active("Notion.exe", "Notes", category);
+fn obsidian(category: &'static str, rule: Option<&'static str>) -> Scene {
+    let mut scene = active("Obsidian.exe", "Notes", category);
     scene.activity.rule = rule;
     scene
 }
@@ -586,12 +587,12 @@ fn span_of(scene: Scene) -> Span {
 
 #[test]
 fn an_uncategorized_span_takes_the_category_and_rule_that_now_match() {
-    let before = span_of(notion(UNCATEGORIZED, None));
+    let before = span_of(obsidian(UNCATEGORIZED, None));
     let mut span = before.clone();
-    assert!(span.reclassify(config_with_notion().classifier()));
+    assert!(span.reclassify(config_with_obsidian().classifier()));
     let expected = Span {
         category: "Projects".to_string(),
-        rule: Some("Notion".to_string()),
+        rule: Some("Obsidian".to_string()),
         ..before
     };
     assert_eq!(span, expected);
@@ -599,7 +600,7 @@ fn an_uncategorized_span_takes_the_category_and_rule_that_now_match() {
 
 #[test]
 fn an_uncategorized_span_that_still_matches_nothing_is_unchanged() {
-    let before = span_of(notion(UNCATEGORIZED, None));
+    let before = span_of(obsidian(UNCATEGORIZED, None));
     let mut span = before.clone();
     assert!(!span.reclassify(Config::built_in().classifier()));
     assert_eq!(span, before);
@@ -607,10 +608,10 @@ fn an_uncategorized_span_that_still_matches_nothing_is_unchanged() {
 
 #[test]
 fn a_span_with_a_category_is_never_reclassified() {
-    let rules = config_with_notion();
+    let rules = config_with_obsidian();
     for scene in [
-        notion("Games", Some("old rule")),
-        away(notion(UNCATEGORIZED, None), at(17, 20, 0)),
+        obsidian("Games", Some("old rule")),
+        away(obsidian(UNCATEGORIZED, None), at(17, 20, 0)),
     ] {
         let before = span_of(scene);
         let mut span = before.clone();
@@ -623,13 +624,13 @@ fn a_span_with_a_category_is_never_reclassified() {
 fn a_reclassified_open_span_keeps_growing_under_the_new_rule() {
     let t0 = at(17, 20, 0);
     let mut spans = builder();
-    feed(&mut spans, t0, t0 + 10, notion(UNCATEGORIZED, None));
-    spans.reclassify_open(config_with_notion().classifier());
+    feed(&mut spans, t0, t0 + 10, obsidian(UNCATEGORIZED, None));
+    spans.reclassify_open(config_with_obsidian().classifier());
     let closed = feed(
         &mut spans,
         t0 + 12,
         t0 + 20,
-        notion("Projects", Some("Notion")),
+        obsidian("Projects", Some("Obsidian")),
     );
     assert_eq!(closed, []);
     let span = spans.finish().expect("an open span");

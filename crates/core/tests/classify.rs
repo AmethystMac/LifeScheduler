@@ -48,6 +48,52 @@ fn genshin_is_matched_by_title_when_the_exe_is_unknown() {
 }
 
 #[test]
+fn a_video_about_genshin_is_entertainment() {
+    let config = default_config();
+    let got = classify(
+        &config,
+        Some("firefox.exe"),
+        Some("Genshin Impact 6.0 trailer - YouTube — Mozilla Firefox"),
+    );
+    assert_eq!(got.category, "Entertainment");
+}
+
+#[test]
+fn notion_and_advent_of_code_are_projects() {
+    let config = default_config();
+    let got = classify(&config, Some("Notion.exe"), Some("Reading list"));
+    assert_eq!(got.category, "Projects");
+    assert_eq!(got.rule, Some("Projects apps"));
+    let got = classify(
+        &config,
+        Some("firefox.exe"),
+        Some("Day 5 - Advent of Code 2026 — Mozilla Firefox"),
+    );
+    assert_eq!(got.category, "Projects");
+    assert_eq!(got.rule, Some("Projects browser"));
+}
+
+#[test]
+fn value_research_is_finance_also_when_searched_for() {
+    let config = default_config();
+    for title in [
+        "Best index funds | Value Research — Mozilla Firefox",
+        // "Google Search" alone would be Projects.
+        "value research - Google Search — Mozilla Firefox",
+    ] {
+        let got = classify(&config, Some("firefox.exe"), Some(title));
+        assert_eq!(got.category, "Finance", "{title}");
+    }
+}
+
+#[test]
+fn the_apps_own_window_is_uncategorized() {
+    let config = default_config();
+    let got = classify(&config, Some("lifescheduler.exe"), Some("LifeScheduler"));
+    assert_eq!(got.category, UNCATEGORIZED);
+}
+
+#[test]
 fn unmatched_firefox_is_uncategorized() {
     let config = default_config();
     let got = classify(

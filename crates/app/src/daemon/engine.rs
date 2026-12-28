@@ -1291,14 +1291,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    fn notion() -> FakeProbe {
-        FakeProbe::using("Notion.exe", "Notes")
+    fn obsidian() -> FakeProbe {
+        FakeProbe::using("Obsidian.exe", "Notes")
     }
 
-    /// The default config with one more rule: Notion belongs to Projects.
-    fn config_with_notion() -> Config {
+    /// The default config with one more rule: Obsidian belongs to Projects.
+    fn config_with_obsidian() -> Config {
         let rule =
-            "\n[[rule]]\nname = \"Notion\"\ncategory = \"Projects\"\nexe = [\"Notion.exe\"]\n";
+            "\n[[rule]]\nname = \"Obsidian\"\ncategory = \"Projects\"\nexe = [\"Obsidian.exe\"]\n";
         Config::from_toml_str(&format!("{DEFAULT_CONFIG_TOML}{rule}")).unwrap()
     }
 
@@ -1317,21 +1317,21 @@ mod tests {
             rule: None,
         };
         let before = [
-            span(yesterday, t0 - 24 * HOUR, "Notion.exe", UNCATEGORIZED),
-            span(today(), t0 - 3 * HOUR, "Notion.exe", UNCATEGORIZED),
-            span(today(), t0 - 2 * HOUR, "Notion.exe", "Games"),
+            span(yesterday, t0 - 24 * HOUR, "Obsidian.exe", UNCATEGORIZED),
+            span(today(), t0 - 3 * HOUR, "Obsidian.exe", UNCATEGORIZED),
+            span(today(), t0 - 2 * HOUR, "Obsidian.exe", "Games"),
             span(today(), t0 - HOUR, "other.exe", UNCATEGORIZED),
         ];
         let mut db = Db::open_in_memory().unwrap();
         db.save_spans(&before).unwrap();
         let mut engine = engine_with(db, t0);
 
-        engine.reload(config_with_notion(), t0);
+        engine.reload(config_with_obsidian(), t0);
 
         assert_eq!(engine.db.spans_on(yesterday).unwrap(), before[..1]);
         let moved = Span {
             category: PROJECTS.to_owned(),
-            rule: Some("Notion".to_owned()),
+            rule: Some("Obsidian".to_owned()),
             ..before[1].clone()
         };
         assert_eq!(
@@ -1344,10 +1344,10 @@ mod tests {
     fn the_window_in_use_moves_to_the_new_category_and_stays_there() {
         let t0 = eight_pm();
         let mut engine = engine(t0);
-        engine.probe = notion();
+        engine.probe = obsidian();
         run_ticks(&mut engine, t0, t0 + 62);
         assert_eq!(saved_since(&engine, t0), [row(0, 60, UNCATEGORIZED)]);
-        engine.reload(config_with_notion(), t0 + 61);
+        engine.reload(config_with_obsidian(), t0 + 61);
         assert_eq!(saved_since(&engine, t0), [row(0, 60, PROJECTS)]);
         run_ticks(&mut engine, t0 + 62, t0 + 72);
         engine.probe = leetcode();
@@ -1364,11 +1364,11 @@ mod tests {
             engine.db.connection().execute_batch(&sql).unwrap();
         };
         read_only(&engine, "ON");
-        engine.probe = notion();
+        engine.probe = obsidian();
         run_ticks(&mut engine, t0, t0 + 10);
         engine.probe = leetcode();
         run_ticks(&mut engine, t0 + 10, t0 + 20);
-        engine.reload(config_with_notion(), t0 + 20);
+        engine.reload(config_with_obsidian(), t0 + 20);
         read_only(&engine, "OFF");
         engine.stop(t0 + 20);
         assert_eq!(
@@ -1382,9 +1382,9 @@ mod tests {
         // 04:00 on the 27th.
         let boundary = eight_pm() + 8 * HOUR;
         let mut engine = engine(boundary - 20);
-        engine.probe = notion();
+        engine.probe = obsidian();
         run_ticks(&mut engine, boundary - 20, boundary);
-        engine.reload(config_with_notion(), boundary + 1);
+        engine.reload(config_with_obsidian(), boundary + 1);
         run_ticks(&mut engine, boundary + 2, boundary + 12);
         engine.stop(boundary + 10);
         assert_eq!(
@@ -1447,7 +1447,7 @@ mod tests {
         // Without the reload, the second reading would only come after a minute.
         let mut slow = Config::built_in();
         slow.settings.sample_interval_seconds = 60;
-        let engine = start_engine(Db::open(&path).unwrap(), slow, notion(), t0);
+        let engine = start_engine(Db::open(&path).unwrap(), slow, obsidian(), t0);
         let clock = AtomicI64::new(t0);
         let (tick_tx, ticks) = mpsc::channel();
         let handle = spawn(engine, move || {
@@ -1458,7 +1458,7 @@ mod tests {
         .unwrap();
         let next_reading = || ticks.recv_timeout(Duration::from_secs(10));
         next_reading().expect("a reading at the start");
-        let mut fast = config_with_notion();
+        let mut fast = config_with_obsidian();
         fast.settings.sample_interval_seconds = 1;
         handle.reload_config(fast);
         // The reload reads the clock once itself.

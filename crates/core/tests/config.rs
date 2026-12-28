@@ -1,4 +1,6 @@
-use lifescheduler_core::config::{Config, DEFAULT_CONFIG_TOML};
+use std::collections::HashSet;
+
+use lifescheduler_core::config::{CategoryKind, Config, DEFAULT_CONFIG_TOML};
 
 /// A small valid config. Tests change one thing in it and check the reported line.
 const BASE: &str = r##"
@@ -91,34 +93,91 @@ fn base_config_is_valid() {
     assert_eq!(config.settings.bedtime.to_string(), "23:30");
 }
 
+/// A default category: name, kind, group, weekly hours, and minutes on a workday, on the weekend
+/// and on a day off.
+type DefaultCategory<'a> = (
+    &'a str,
+    CategoryKind,
+    Option<&'a str>,
+    Option<f64>,
+    Option<[u32; 3]>,
+);
+
 #[test]
-fn default_config_parses_and_validates() {
+fn the_default_categories_have_their_kinds_groups_and_targets() {
+    use CategoryKind::{Allowance, Passive, Productive};
+    let languages = Some("Languages");
     let config = Config::from_toml_str(DEFAULT_CONFIG_TOML).unwrap();
-    for name in [
-        "Projects",
-        "LeetCode",
-        "Job prep",
-        "English",
-        "Japanese",
-        "Hindi",
-        "German",
-        "Games",
-        "Entertainment",
-    ] {
-        assert!(
-            config.categories.iter().any(|c| c.name.as_ref() == name),
-            "missing category {name}"
-        );
-    }
-    let german = config
+    let categories: Vec<DefaultCategory> = config
         .categories
         .iter()
-        .find(|c| c.name.as_ref() == "German")
-        .unwrap();
-    assert!(!german.enabled, "German is disabled by default");
-    assert!(!config.templates.workday.is_empty());
-    assert!(!config.templates.weekend.is_empty());
-    assert!(!config.templates.day_off.is_empty());
+        .map(|c| {
+            let minutes = c.daily_minutes.as_ref();
+            (
+                c.name.as_ref().as_str(),
+                c.kind,
+                c.group.as_deref(),
+                c.weekly_target_hours,
+                minutes.map(|m| [m.workday, m.weekend, m.day_off]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        categories,
+        [
+            ("Projects", Productive, None, Some(12.0), None),
+            ("LeetCode", Productive, None, Some(4.0), None),
+            ("Job prep", Productive, None, Some(2.0), None),
+            ("English", Productive, languages, Some(1.5), None),
+            ("Japanese", Productive, languages, Some(1.0), None),
+            ("Hindi", Productive, languages, Some(1.0), None),
+            ("Games", Allowance, None, None, Some([60, 120, 0])),
+            ("Entertainment", Passive, None, None, None),
+            ("Finance", Passive, None, None, None),
+        ]
+    );
+    assert!(config.categories.iter().all(|c| c.enabled));
+}
+
+#[test]
+fn the_default_config_has_a_template_for_every_day_type() {
+    let templates = Config::built_in().templates;
+    assert!(!templates.workday.is_empty());
+    assert!(!templates.weekend.is_empty());
+    assert!(!templates.day_off.is_empty());
+}
+
+#[test]
+fn every_default_category_has_a_colour_of_its_own() {
+    let mut seen = HashSet::new();
+    for category in Config::built_in().categories {
+        let color = category.color.to_uppercase();
+        let digits = color.strip_prefix('#').unwrap_or_default();
+        assert!(
+            digits.len() == 6 && digits.chars().all(|c| c.is_ascii_hexdigit()),
+            "{color} is not #RRGGBB"
+        );
+        assert!(seen.insert(color.clone()), "{color} is used twice");
+    }
+}
+
+#[test]
+fn every_section_of_the_default_config_starts_with_a_comment() {
+    let lines: Vec<&str> = DEFAULT_CONFIG_TOML.lines().collect();
+    let mut seen = HashSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        // Only the first of several entries like `[[category]]` needs one.
+        if !line.starts_with('[') || !seen.insert(line) {
+            continue;
+        }
+        let explained = lines[..index]
+            .iter()
+            .rev()
+            .take_while(|above| above.starts_with('#'))
+            .any(|above| above.contains(char::is_alphabetic));
+        assert!(explained, "{line} on line {} has no comment", index + 1);
+    }
+    assert_eq!(seen.len(), 10, "{seen:?}");
 }
 
 #[test]
@@ -437,13 +496,24 @@ fn error_display_names_the_line() {
 
 #[test]
 fn the_planning_order_is_the_priority_list_without_what_is_never_planned() {
-    // German is disabled; Games and Entertainment have no weekly target.
+    // Games, Entertainment and Finance have no weekly target.
     assert_eq!(
         Config::built_in().planning_order(),
         [
             "Projects", "LeetCode", "Job prep", "English", "Japanese", "Hindi"
         ]
     );
+}
+
+#[test]
+fn a_disabled_category_is_not_in_the_planning_order() {
+    let text = replace_once(
+        BASE,
+        "weekly_target_hours = 1.5",
+        "weekly_target_hours = 1.5\nenabled = false",
+    );
+    let config = Config::from_toml_str(&text).unwrap();
+    assert_eq!(config.planning_order(), ["Projects"]);
 }
 
 #[test]
