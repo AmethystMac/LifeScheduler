@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use crate::config::{Config, Settings};
 use crate::planner::template::{Preference, SectionKind, Skeleton};
-use crate::planner::{AnytimeBlock, Block, BlockKind, Plan};
+use crate::planner::{
+    AnytimeBlock, Block, BlockKind, Plan, longest_task, step, step_at_or_after, step_at_or_before,
+};
 use crate::targets::DailyTarget;
 use crate::time::ClockTime;
 
@@ -22,6 +24,28 @@ pub fn fill_slots(
     done_today: &HashMap<String, i64>,
     order: &[String],
 ) -> Plan {
+    fill_with_overtime(config, skeleton, targets, done_today, order, None)
+}
+
+/// Time after bedtime for tasks that didn't fit before it.
+pub(super) struct Overtime<'a> {
+    /// The end of the skeleton. Empty ones don't say when that is.
+    pub from: ClockTime,
+    /// The latest end.
+    pub until: ClockTime,
+    /// The only categories that may use it, as long as they still need time today.
+    pub categories: &'a [String],
+}
+
+/// The same as [`fill_slots`], but goes on after the skeleton if tasks didn't fit.
+pub(super) fn fill_with_overtime(
+    config: &Config,
+    skeleton: &Skeleton,
+    targets: &[DailyTarget],
+    done_today: &HashMap<String, i64>,
+    order: &[String],
+    overtime: Option<Overtime>,
+) -> Plan {
     let mut needs = Needs::new(config, targets, done_today, order);
     let mut blocks = Blocks::new(&config.settings);
     for section in &skeleton.sections {
@@ -38,6 +62,9 @@ pub fn fill_slots(
             }
         };
         blocks.push(from, until, kind);
+    }
+    if let Some(overtime) = overtime {
+        fill_overtime(&overtime, &mut needs, &mut blocks);
     }
 
     let anytime = skeleton
@@ -80,6 +107,22 @@ fn fill_slot(
         let category = needs.plan(&choice, minutes);
         blocks.push(from, from + minutes, BlockKind::Task(category));
         from += minutes;
+    }
+}
+
+fn fill_overtime(overtime: &Overtime, needs: &mut Needs, blocks: &mut Blocks) {
+    let until = step_at_or_before(blocks.minutes_of(overtime.until), blocks.settings);
+    let mut end = blocks.minutes_of(overtime.from).max(blocks.end());
+    while let Some(choice) = needs.choose_for_today(overtime.categories) {
+        let from = step_at_or_after(end, blocks.settings);
+        if from >= until {
+            return;
+        }
+        let minutes = blocks.whole_steps(choice.seconds).min(until - from);
+        let category = needs.plan(&choice, minutes);
+        blocks.push(end, from, BlockKind::Free);
+        end = from + minutes;
+        blocks.push(from, end, BlockKind::Task(category));
     }
 }
 
@@ -159,6 +202,18 @@ impl<'a> Needs<'a> {
             .or_else(|| first(|need| need.this_week, false))
     }
 
+    /// The first of `categories` that still needs time today.
+    fn choose_for_today(&self, categories: &[String]) -> Option<Choice> {
+        self.0
+            .iter()
+            .enumerate()
+            .find(|(_, need)| need.today > 0 && categories.iter().any(|name| name == need.category))
+            .map(|(index, need)| Choice {
+                index,
+                seconds: need.today,
+            })
+    }
+
     /// Takes planned time off what the category needs, and returns its name.
     fn plan(&mut self, choice: &Choice, minutes: u32) -> String {
         let need = &mut self.0[choice.index];
@@ -170,46 +225,49 @@ impl<'a> Needs<'a> {
 }
 
 /// The blocks of the day so far. Times are in minutes since the day began at the day boundary.
-struct Blocks {
-    boundary: ClockTime,
-    step: u32,
-    /// In whole steps.
-    longest_task: u32,
+struct Blocks<'a> {
+    settings: &'a Settings,
     /// Neighbours are never of the same kind.
     stretches: Vec<(u32, u32, BlockKind)>,
 }
 
-impl Blocks {
-    fn new(settings: &Settings) -> Self {
-        let step = settings.block_step_minutes.max(1);
+impl<'a> Blocks<'a> {
+    fn new(settings: &'a Settings) -> Self {
         Self {
-            boundary: settings.day_boundary,
-            step,
-            longest_task: (settings.block_max_minutes / step).max(1) * step,
+            settings,
             stretches: Vec::new(),
         }
     }
 
     fn minutes_of(&self, time: ClockTime) -> u32 {
-        time.minutes_into_day(self.boundary).into()
+        time.minutes_into_day(self.settings.day_boundary).into()
     }
 
     fn clock_time(&self, minutes_into_day: u32) -> ClockTime {
         let minutes = u16::try_from(minutes_into_day).expect("a day has fewer minutes than a u16");
-        ClockTime::from_minutes_into_day(minutes, self.boundary)
+        ClockTime::from_minutes_into_day(minutes, self.settings.day_boundary)
+    }
+
+    /// Where the last block ends, or zero if there is none.
+    fn end(&self) -> u32 {
+        self.stretches.last().map_or(0, |&(_, until, _)| until)
     }
 
     /// The shortest time in whole steps, in minutes, that is enough for `seconds`.
     fn whole_steps(&self, seconds: i64) -> u32 {
-        let step = i64::from(self.step) * SECONDS_PER_MINUTE;
+        let step_minutes = step(self.settings);
+        let step = i64::from(step_minutes) * SECONDS_PER_MINUTE;
         let steps = seconds / step + i64::from(seconds % step > 0);
         u32::try_from(steps)
             .unwrap_or(u32::MAX)
-            .saturating_mul(self.step)
+            .saturating_mul(step_minutes)
     }
 
     /// Adds a block, or makes the last one longer if it is of the same kind.
     fn push(&mut self, from: u32, until: u32, kind: BlockKind) {
+        if from >= until {
+            return;
+        }
         match self.stretches.last_mut() {
             Some((_, last_until, last_kind)) if *last_kind == kind => *last_until = until,
             _ => self.stretches.push((from, until, kind)),
@@ -218,11 +276,12 @@ impl Blocks {
 
     /// The finished blocks, with long tasks cut into pieces.
     fn into_vec(self) -> Vec<Block> {
+        let longest_task = longest_task(self.settings);
         let mut blocks = Vec::new();
         for &(mut from, until, ref kind) in &self.stretches {
             while from < until {
                 let end = match kind {
-                    BlockKind::Task(_) => from.saturating_add(self.longest_task).min(until),
+                    BlockKind::Task(_) => from.saturating_add(longest_task).min(until),
                     _ => until,
                 };
                 blocks.push(Block {

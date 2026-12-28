@@ -7,7 +7,7 @@ use chrono::{Datelike, Days, NaiveDate};
 
 use crate::config::{Config, Weekday};
 use crate::day::{DayType, suggest_day_type};
-use crate::planner::template::{SectionKind, day_skeleton};
+use crate::planner::template::{SectionKind, Skeleton, day_skeleton};
 use crate::time::ClockTime;
 
 const DAYS_PER_WEEK: u32 = 7;
@@ -36,15 +36,21 @@ pub fn week_start(date: NaiveDate, starts_on: Weekday) -> NaiveDate {
         .unwrap_or(date)
 }
 
-/// How many minutes a usual day of this type has for tasks: its slots, and its tasks for any
-/// time of the day. On a workday only the evening counts.
-pub fn capacity_minutes(config: &Config, day_type: DayType) -> u32 {
+/// The shape of a day of this type that starts when it usually does. On a workday only the evening
+/// counts.
+pub(crate) fn usual_day(config: &Config, day_type: DayType) -> Skeleton {
     let usual_start = match day_type {
         DayType::Workday => WORKDAY_EVENING_START,
         DayType::Weekend | DayType::DayOff => FREE_DAY_START,
     };
     let usual_start = ClockTime::parse(usual_start).expect("the constants are valid HH:MM");
-    let day = day_skeleton(config, day_type, usual_start, true);
+    day_skeleton(config, day_type, usual_start, true)
+}
+
+/// How many minutes a usual day of this type has for tasks: its slots, and its tasks for any
+/// time of the day.
+pub fn capacity_minutes(config: &Config, day_type: DayType) -> u32 {
+    let day = usual_day(config, day_type);
 
     let into_day = |time: ClockTime| time.minutes_into_day(config.settings.day_boundary);
     let slots: u32 = day

@@ -1,6 +1,6 @@
 //! What a command from a window does to the stored day.
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use chrono::NaiveDate;
 use lifescheduler_core::day::{DayError, DayState};
 use lifescheduler_storage::{Command, StoredDay};
@@ -40,7 +40,8 @@ pub fn apply(
                 ..day
             })
         }
-        Command::Replan => bail!("planning is not available yet"),
+        // The day itself stays as it is.
+        Command::Replan => Ok(stored.ok_or(DayError::NotStarted)?),
     }
 }
 
@@ -165,10 +166,16 @@ mod tests {
     }
 
     #[test]
-    fn planning_again_is_refused_until_there_is_a_planner() {
+    fn planning_again_leaves_a_started_day_as_it_is() {
+        for stored in [day(DayType::Workday, Some(150)), day(DayType::DayOff, None)] {
+            assert_eq!(
+                apply(&Command::Replan, 200, date(), Some(stored.clone())).unwrap(),
+                stored
+            );
+        }
         assert_eq!(
-            error(&Command::Replan, Some(day(DayType::Workday, None))),
-            "planning is not available yet"
+            error(&Command::Replan, None),
+            "the day has not been started yet"
         );
     }
 }

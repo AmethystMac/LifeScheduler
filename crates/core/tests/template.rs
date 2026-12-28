@@ -1,7 +1,7 @@
 use lifescheduler_core::config::{Config, DEFAULT_CONFIG_TOML};
 use lifescheduler_core::day::DayType;
 use lifescheduler_core::planner::template::{
-    AnytimeTask, Preference, Section, SectionKind, Skeleton, day_skeleton,
+    AnytimeTask, Preference, Section, SectionKind, Skeleton, allowance_starts, day_skeleton,
 };
 use lifescheduler_core::time::ClockTime;
 
@@ -195,15 +195,66 @@ fn work_and_meals_begin_at_the_exact_start() {
 }
 
 #[test]
-fn a_start_during_games_leaves_the_rest_of_them() {
+fn a_start_during_games_moves_them_so_that_they_keep_their_length() {
     assert_eq!(
         workday("21:20", WORK_DONE),
         [
             "21:20-21:30 free",
-            "21:30-22:00 allowance Games",
-            "22:00-23:30 slot for Projects",
+            "21:30-22:30 allowance Games",
+            "22:30-23:30 slot for Projects",
         ]
     );
+}
+
+#[test]
+fn a_start_after_games_still_begins_with_them() {
+    assert_eq!(
+        workday("22:15", WORK_DONE),
+        [
+            "22:15-23:15 allowance Games",
+            "23:15-23:30 slot for Projects",
+        ]
+    );
+    assert_eq!(workday("22:45", WORK_DONE), ["22:45-23:30 allowance Games"]);
+}
+
+#[test]
+fn moved_games_go_around_a_meal() {
+    let config = with_templates(
+        "[[template.weekend]]\nfrom = \"19:00\"\nuntil = \"20:00\"\nallowance = \"Games\"\n\
+         [[template.weekend]]\nfrom = \"21:00\"\nslot = {}",
+    );
+    assert_eq!(
+        sections(&config, DayType::Weekend, "19:30", WORKING),
+        [
+            "19:30-20:00 allowance Games",
+            "20:00-21:00 dinner",
+            "21:00-21:30 allowance Games",
+            "21:30-23:30 slot",
+        ]
+    );
+}
+
+#[test]
+fn the_time_for_games_begins_where_the_template_first_mentions_them() {
+    let starts = |config: &Config, day_type| -> Vec<String> {
+        allowance_starts(config, day_type)
+            .iter()
+            .map(|(name, from)| format!("{name} {from}"))
+            .collect()
+    };
+    let config = Config::built_in();
+    assert_eq!(starts(&config, DayType::Workday), ["Games 21:00"]);
+    assert_eq!(starts(&config, DayType::Weekend), ["Games 21:00"]);
+    assert!(starts(&config, DayType::DayOff).is_empty());
+
+    let twice = with_templates(
+        "[[template.weekend]]\nfrom = \"14:00\"\nuntil = \"15:30\"\nallowance = \"Games\"\n\
+         [[template.weekend]]\nfrom = \"21:00\"\nallowance = \"Games\"",
+    );
+    assert_eq!(starts(&twice, DayType::Weekend), ["Games 14:00"]);
+    let all_day = with_templates("[[template.weekend]]\nallowance = \"Games\"");
+    assert_eq!(starts(&all_day, DayType::Weekend), ["Games 04:00"]);
 }
 
 #[test]
@@ -273,9 +324,9 @@ fn nothing_is_planned_after_bedtime() {
 #[test]
 fn a_meal_does_not_go_past_bedtime_either() {
     let config = default_with(DINNER, r#"dinner = { start = "23:00", end = "23:45" }"#);
-    let evening = sections(&config, DayType::Workday, "22:00", WORK_DONE);
+    let evening = sections(&config, DayType::Workday, "21:00", WORK_DONE);
     assert_eq!(
-        evening,
+        evening[1..],
         ["22:00-23:00 slot for Projects", "23:00-23:30 dinner"]
     );
 }
@@ -283,13 +334,10 @@ fn a_meal_does_not_go_past_bedtime_either() {
 #[test]
 fn the_last_slot_follows_a_bedtime_after_midnight() {
     let config = default_with(BEDTIME, r#"bedtime                 = "00:30""#);
-    let evening = sections(&config, DayType::Workday, "22:00", WORK_DONE);
-    assert_eq!(evening, ["22:00-00:30 slot for Projects"]);
+    let evening = sections(&config, DayType::Workday, "21:00", WORK_DONE);
+    assert_eq!(evening[1..], ["22:00-00:30 slot for Projects"]);
     let evening = sections(&config, DayType::Workday, "00:05", WORK_DONE);
-    assert_eq!(
-        evening,
-        ["00:05-00:15 free", "00:15-00:30 slot for Projects"]
-    );
+    assert_eq!(evening, ["00:05-00:15 free", "00:15-00:30 allowance Games"]);
 }
 
 // --- Fixed blocks ---

@@ -6,11 +6,12 @@ use chrono::NaiveDate;
 use lifescheduler_core::day::DayType;
 use lifescheduler_storage::{Db, StoredDay};
 
-const TABLES: [&str; 8] = [
+const TABLES: [&str; 9] = [
     "command",
     "daily_summary",
     "day",
     "plan",
+    "plan_anytime",
     "plan_block",
     "span",
     "system_event",
@@ -46,7 +47,7 @@ fn temp_dir(test: &str) -> PathBuf {
 fn migration_creates_every_table_and_sets_the_version() {
     let db = Db::open_in_memory().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 4);
+    assert_eq!(db.schema_version().unwrap(), 5);
 }
 
 #[test]
@@ -60,7 +61,7 @@ fn migrating_twice_changes_nothing() {
         .unwrap();
     db.migrate().unwrap();
     assert_eq!(table_names(&db), TABLES);
-    assert_eq!(db.schema_version().unwrap(), 4);
+    assert_eq!(db.schema_version().unwrap(), 5);
     let rows: i64 = db
         .connection()
         .query_row("SELECT COUNT(*) FROM system_event", [], |r| r.get(0))
@@ -80,7 +81,7 @@ fn version_1_database_is_upgraded_and_keeps_its_rows() {
         raw.execute(INSERT_SPAN, []).unwrap();
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 4);
+    assert_eq!(db.schema_version().unwrap(), 5);
     let rows: i64 = db
         .connection()
         .query_row("SELECT COUNT(*) FROM span", [], |r| r.get(0))
@@ -213,7 +214,7 @@ fn file_database_uses_wal_and_survives_reopening() {
         assert_eq!(mode.to_lowercase(), "wal");
     }
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 4);
+    assert_eq!(db.schema_version().unwrap(), 5);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

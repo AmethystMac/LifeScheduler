@@ -1,9 +1,14 @@
 //! Plans the day: first its shape (see [`template`]), then a category for every open slot (see
-//! [`fill`]).
+//! [`fill`]). When something gets in the way, the rest of the day is planned again (see
+//! [`replan`]).
 
+use std::fmt;
+
+use crate::config::Settings;
 use crate::time::ClockTime;
 
 pub mod fill;
+pub mod replan;
 pub mod template;
 
 /// What to do on one day.
@@ -41,4 +46,53 @@ pub enum BlockKind {
 pub struct AnytimeBlock {
     pub category: String,
     pub minutes: u32,
+}
+
+/// Why a plan was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlanReason {
+    DayStart,
+    WorkModeOff,
+    /// The work of a workday is over.
+    WorkEnd,
+    ConfigReload,
+    /// The user asked for it.
+    Manual,
+}
+
+/// The length that planned times are a multiple of, in minutes.
+fn step(settings: &Settings) -> u32 {
+    settings.block_step_minutes.max(1)
+}
+
+/// The longest a task may be, in whole steps.
+fn longest_task(settings: &Settings) -> u32 {
+    let step = step(settings);
+    (settings.block_max_minutes / step).max(1) * step
+}
+
+/// The first step of the clock, like a quarter hour, that is not before a minute of the day.
+fn step_at_or_after(minutes_into_day: u32, settings: &Settings) -> u32 {
+    // Steps count from midnight, the minutes of the day from its boundary.
+    let boundary = u32::from(settings.day_boundary.minutes());
+    (minutes_into_day + boundary).next_multiple_of(step(settings)) - boundary
+}
+
+/// The last step of the clock that is not after a minute of the day.
+fn step_at_or_before(minutes_into_day: u32, settings: &Settings) -> u32 {
+    let boundary = u32::from(settings.day_boundary.minutes());
+    let step = step(settings);
+    ((minutes_into_day + boundary) / step * step).saturating_sub(boundary)
+}
+
+/// For the log, e.g. `20:00-21:00 dinner`.
+impl fmt::Display for Block {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match &self.kind {
+            BlockKind::Fixed(name) | BlockKind::Allowance(name) | BlockKind::Task(name) => name,
+            BlockKind::Work => "work",
+            BlockKind::Free => "free",
+        };
+        write!(f, "{}-{} {name}", self.from, self.until)
+    }
 }

@@ -46,6 +46,8 @@ pub enum TrayChoice {
     EndWorkday,
     /// Turn Work Mode on, or off if it is on.
     WorkMode,
+    /// Plan the rest of the day again.
+    Replan,
     ReloadConfig,
     OpenConfigFile,
     Quit,
@@ -99,6 +101,11 @@ impl Tray {
         self.menu.show_work_mode(on);
     }
 
+    /// Lets the user choose *Replan from now*, or greys it out.
+    pub fn allow_replan(&self, allow: bool) {
+        self.menu.allow_replan(allow);
+    }
+
     /// Replaces the text shown when the mouse is over the icon.
     pub fn set_tooltip(&self, tooltip: &str) -> anyhow::Result<()> {
         self.icon
@@ -116,6 +123,8 @@ struct TrayMenu {
     /// Only in the menu while a workday is going on.
     end_workday: OptionalItem,
     work_mode: CheckMenuItem,
+    /// Greyed out while there is no plan to change.
+    replan: MenuItem,
 }
 
 /// Where the next step of the day goes, *Start day…* or *End workday…*: right after *Open Today*.
@@ -172,6 +181,10 @@ impl TrayMenu {
         menu.insert(&work_mode, WORK_MODE_POSITION)
             .context("adding Work Mode to the tray menu")?;
         choices.push((work_mode.id().clone(), TrayChoice::WorkMode));
+        let replan = MenuItem::new("Replan from now", false, None);
+        menu.insert(&replan, WORK_MODE_POSITION + 1)
+            .context("adding Replan from now to the tray menu")?;
+        choices.push((replan.id().clone(), TrayChoice::Replan));
         let start_day = OptionalItem::new("Start day…");
         choices.push((start_day.item.id().clone(), TrayChoice::StartDay));
         let end_workday = OptionalItem::new("End workday…");
@@ -182,6 +195,7 @@ impl TrayMenu {
             start_day,
             end_workday,
             work_mode,
+            replan,
         })
     }
 
@@ -190,6 +204,12 @@ impl TrayMenu {
     fn show_work_mode(&self, on: bool) {
         if self.work_mode.is_checked() != on {
             self.work_mode.set_checked(on);
+        }
+    }
+
+    fn allow_replan(&self, allow: bool) {
+        if self.replan.is_enabled() != allow {
+            self.replan.set_enabled(allow);
         }
     }
 
@@ -284,6 +304,7 @@ mod tests {
         let without = [
             "Open Today",
             "Work Mode",
+            "Replan from now",
             "Reload config",
             "Open config file",
             "Quit",
@@ -292,6 +313,7 @@ mod tests {
             "Open Today",
             "Start day…",
             "Work Mode",
+            "Replan from now",
             "Reload config",
             "Open config file",
             "Quit",
@@ -328,7 +350,13 @@ mod tests {
         let with = |step: Option<&'static str>| {
             let mut expected = vec!["Open Today"];
             expected.extend(step);
-            expected.extend(["Work Mode", "Reload config", "Open config file", "Quit"]);
+            expected.extend([
+                "Work Mode",
+                "Replan from now",
+                "Reload config",
+                "Open config file",
+                "Quit",
+            ]);
             expected
         };
         let mut menu = TrayMenu::new().unwrap();
@@ -365,6 +393,28 @@ mod tests {
         assert_eq!(
             next_choice(std::iter::empty(), &mut chosen, &menu.choices),
             Some(TrayChoice::WorkMode)
+        );
+    }
+
+    #[test]
+    fn replan_is_greyed_out_until_it_is_allowed() {
+        let menu = TrayMenu::new().unwrap();
+        let item = menu.menu.items()[2].as_menuitem_unchecked().clone();
+        assert_eq!(item.text(), "Replan from now");
+        assert!(!item.is_enabled());
+        for allow in [true, true, false] {
+            menu.allow_replan(allow);
+            assert_eq!(item.is_enabled(), allow);
+        }
+    }
+
+    #[test]
+    fn choosing_replan_is_understood() {
+        let menu = TrayMenu::new().unwrap();
+        let mut chosen = [menu.menu.items()[2].id().clone()].into_iter();
+        assert_eq!(
+            next_choice(std::iter::empty(), &mut chosen, &menu.choices),
+            Some(TrayChoice::Replan)
         );
     }
 

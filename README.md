@@ -8,7 +8,8 @@ you start it. It never touches the network.
 > You can start the day and choose what comes first, and a plain window shows today's time per
 > category. In the evening the app asks whether your workday has ended. Work Mode counts all time as
 > Work while you are in a meeting on another computer.
-> Planning is not built yet, so the chosen order is only saved for now.
+> The day is planned when you start it and again when something gets in the way. The window doesn't show
+> the plan yet; for now it is in the log.
 
 ## Requirements
 
@@ -105,6 +106,18 @@ While it is on, all time counts as Work, whatever this PC shows and even while i
   `day_boundary` on) it is off, and you are asked to start the day as usual.
 - Time while the PC was off or asleep, or the app wasn't running, never counts as Work.
 
+## The plan of the day
+
+Starting the day makes a plan for it from your weekly targets, the day templates in `config.toml` and
+what you have already done this week. The rest of the day is planned again when you turn Work Mode off,
+when the workday ends, when you reload the config and when you choose *Replan from now* in the tray menu.
+Doing something else than planned changes nothing.
+
+- What is already past stays in the plan, and what you really did today counts.
+- An allowance like Games is never cut. If its time is missed, it moves later and tasks get less.
+- The first plan ends at `bedtime` (23:30). A new plan may go on until `bedtime_final_nudge` (00:00) with
+  tasks that didn't fit. Whatever is left over stays in the week.
+
 ## Tray menu
 
 Right-click the icon for the menu:
@@ -115,6 +128,7 @@ Right-click the icon for the menu:
 | *Start day…* | Opens the window on the Start day page. Only there until the day is started. |
 | *End workday…* | Opens the window on the End workday page. Only there while a workday is going on. |
 | *Work Mode* | Turns Work Mode on or off. The check mark shows whether it is on. |
+| *Replan from now* | Plans the rest of the day again. Greyed out until the day is started. |
 | *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using and a notification shows the first problem; click it to open the file. The icon's tooltip shows the problem too, and the log lists them all. |
 | *Open config file* | Opens `config.toml` in Notepad. |
 | *Quit* | Saves and stops tracking. |

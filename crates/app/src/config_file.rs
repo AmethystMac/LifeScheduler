@@ -131,7 +131,7 @@ mod tests {
         let dir = temp_dir("invalid");
         let path = dir.join("config.toml");
         // The default config aligns its values, so match the value and its comment.
-        let bedtime = r#""23:30" # nothing is planned after this"#;
+        let bedtime = r#""23:30" # the first plan of a day ends here"#;
         assert!(
             DEFAULT_CONFIG_TOML.contains(bedtime),
             "default sets bedtime"

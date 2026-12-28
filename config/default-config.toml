@@ -13,8 +13,8 @@ sample_interval_seconds = 2       # how often the foreground window is checked
 idle_threshold_minutes  = 5       # no input for this long = idle
 day_boundary            = "04:00" # a "day" runs from 04:00 to 04:00
 week_starts_on          = "Monday"
-bedtime                 = "23:30" # nothing is planned after this
-bedtime_final_nudge     = "00:00" # last reminder to stop
+bedtime                 = "23:30" # the first plan of a day ends here
+bedtime_final_nudge     = "00:00" # last reminder to stop; a new plan may put what didn't fit before this
 block_step_minutes      = 15      # plan blocks snap to this
 block_max_minutes       = 90      # longer blocks are split
 
@@ -116,7 +116,7 @@ default = ["Projects", "LeetCode", "Job prep", "English", "Japanese", "Hindi", "
 #   slot = {}                         -> filled by priority
 #   slot = { prefer = "LeetCode" }    -> goes to that category if it still needs time today
 #   slot = { prefer_group = "..." }   -> goes to one category of that group, the same way
-#   allowance = "Games"               -> the allowance for this day type
+#   allowance = "Games"               -> the allowance for this day type, moved later if its time is missed
 #   free = true                       -> not planned (still tracked), like any time not listed here
 #   work = true                       -> working hours; open for tasks once the workday has ended
 # Lunch and dinner come from [fixed] above and are not listed here.

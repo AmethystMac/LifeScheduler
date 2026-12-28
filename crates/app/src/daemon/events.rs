@@ -18,6 +18,10 @@ pub enum Event {
         at: i64,
         on: bool,
     },
+    /// The user wants the rest of the day planned again.
+    Replan {
+        at: i64,
+    },
     /// Use this config from now on.
     ReloadConfig(Box<Config>),
     /// Save everything and end the thread.

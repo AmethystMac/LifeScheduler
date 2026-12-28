@@ -3,6 +3,7 @@
 mod commands;
 mod engine;
 mod events;
+mod planning;
 mod scheduler;
 mod tray;
 
@@ -68,15 +69,18 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
     let probe = WindowsProbe::default();
     // The engine knows what the menu should show, but only this thread can change the menu.
     let needs_start = Arc::new(AtomicBool::new(false));
+    let day_started = Arc::new(AtomicBool::new(false));
     let workday_running = Arc::new(AtomicBool::new(false));
     let work_mode = Arc::new(AtomicBool::new(false));
     let engine = Engine::start(db, loaded.config, probe, notifier.clone(), Local, now())?
         .on_status({
             let needs_start = Arc::clone(&needs_start);
+            let day_started = Arc::clone(&day_started);
             let workday_running = Arc::clone(&workday_running);
             let work_mode = Arc::clone(&work_mode);
             move |status| {
                 needs_start.store(status.needs_start, Ordering::Relaxed);
+                day_started.store(status.day_started, Ordering::Relaxed);
                 workday_running.store(status.workday_running, Ordering::Relaxed);
                 work_mode.store(status.work_mode, Ordering::Relaxed);
                 if let Err(e) = main_loop.wake() {
@@ -94,6 +98,7 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
         if let Err(e) = tray.offer_end_workday(workday_running.load(Ordering::Relaxed)) {
             warn!("{e:#}");
         }
+        tray.allow_replan(day_started.load(Ordering::Relaxed));
         let work_mode = work_mode.load(Ordering::Relaxed);
         tray.show_work_mode(work_mode);
         while let Some(choice) = tray.next_choice() {
@@ -105,6 +110,7 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
                 TrayChoice::EndWorkday => open_window(Some(Page::EndWorkday)),
                 // The opposite of what the menu showed, so clicking twice in a hurry is harmless.
                 TrayChoice::WorkMode => engine.set_work_mode(now(), !work_mode),
+                TrayChoice::Replan => engine.replan(now()),
                 TrayChoice::ReloadConfig => reload(&paths.config_file, &engine, &tray, &notifier),
                 TrayChoice::OpenConfigFile => open_config_file(&paths.config_file),
                 TrayChoice::Quit => {

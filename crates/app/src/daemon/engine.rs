@@ -10,13 +10,15 @@ use chrono::{NaiveDate, TimeZone};
 use lifescheduler_core::activity;
 use lifescheduler_core::config::Config;
 use lifescheduler_core::day::DayState;
+use lifescheduler_core::planner::{Block, PlanReason};
 use lifescheduler_core::spans::{Span, SpanBuilder};
 use lifescheduler_core::time::{local_clock_time, logical_date, moment_in_day};
-use lifescheduler_storage::{Db, PendingCommand, StorageError, StoredDay, SystemEvent};
+use lifescheduler_storage::{Command, Db, PendingCommand, StorageError, StoredDay, SystemEvent};
 use tracing::{error, info, warn};
 
 use super::commands;
 use super::events::Event;
+use super::planning::{self, Trigger};
 use super::scheduler::{question_is_due, reminder_is_due};
 use crate::platform::{ActivityProbe, ClickAction, Notification, Notifier};
 
@@ -38,6 +40,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 pub struct Status {
     /// Whether the user still has to start the day.
     pub needs_start: bool,
+    /// Whether the user has started the day, so that it has a plan. Both are false if that is
+    /// unknown.
+    pub day_started: bool,
     /// Whether a workday is going on that the user can end.
     pub workday_running: bool,
     /// Whether Work Mode is on.
@@ -87,12 +92,15 @@ pub struct Engine<P, N, Tz: TimeZone> {
     last_asked_about_work: Option<i64>,
     /// The last day on which workdays that were left open on earlier days have been ended.
     workdays_checked_on: Option<NaiveDate>,
+    /// What still needs a new plan. It stays until that is saved.
+    plan_trigger: Option<Trigger>,
     report_status: Box<dyn Fn(Status) + Send>,
     reported_status: Option<Status>,
     probe_failing: bool,
     commands_failing: bool,
     day_failing: bool,
     workdays_failing: bool,
+    planning_failing: bool,
 }
 
 impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
@@ -147,14 +155,18 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             last_asked: None,
             last_asked_about_work: None,
             workdays_checked_on: None,
+            plan_trigger: None,
             report_status: Box::new(|_| {}),
             reported_status: None,
             probe_failing: false,
             commands_failing: false,
             day_failing: false,
             workdays_failing: false,
+            planning_failing: false,
         };
         engine.forget_old_work_mode(now);
+        engine.update_day(now);
+        engine.plan_if_there_is_none(now);
         if !engine.is_locked(now) {
             engine.ask_to_start_the_day(now);
         }
@@ -172,6 +184,7 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
     fn report_if_changed(&mut self) {
         let status = Status {
             needs_start: self.needs_start(),
+            day_started: self.day_known && !self.day.needs_start(),
             workday_running: self.workday_since().is_some(),
             work_mode: self.day.work_mode(),
         };
@@ -292,6 +305,12 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             };
             self.db.end_workday(date, latest.max(started_at))?;
             info!(%date, "the workday ended by itself");
+            if date == self.day.date() {
+                self.plan_trigger = Some(Trigger {
+                    reason: PlanReason::WorkEnd,
+                    at: now,
+                });
+            }
         }
         Ok(())
     }
@@ -346,6 +365,12 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
         }
         info!(on, "Work Mode switched");
         self.use_work_mode(on.then(|| WorkMode::since(at)));
+        if !on {
+            self.plan_trigger = Some(Trigger {
+                reason: PlanReason::WorkModeOff,
+                at,
+            });
+        }
         // So that the change counts from now and not from the next reading.
         self.tick(at);
     }
@@ -424,8 +449,71 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
         if changed || now.abs_diff(self.last_save) >= SAVE_EVERY_SECONDS {
             self.save(now);
         }
+        self.plan_if_needed(now);
         self.ask_if_still_working(now);
         self.ask_if_workday_ended(now);
+    }
+
+    /// Makes a plan for a started day that has none, e.g. because the app was closed before it
+    /// could be saved.
+    fn plan_if_there_is_none(&mut self, now: i64) {
+        if !self.day_known || self.day.needs_start() {
+            return;
+        }
+        match self.db.latest_plan(self.day.date()) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                self.plan_trigger = Some(Trigger {
+                    reason: PlanReason::DayStart,
+                    at: now,
+                });
+            }
+            Err(e) => error!("could not look up the plan of today: {e}"),
+        }
+    }
+
+    /// Plans the rest of the day if something happened that needs it. If the plan can't be saved,
+    /// it is tried again at the next reading.
+    fn plan_if_needed(&mut self, now: i64) {
+        let Some(trigger) = self.plan_trigger else {
+            return;
+        };
+        self.update_day(now);
+        if !self.day_known {
+            return;
+        }
+        let date = self.day.date();
+        let boundary = self.config.settings.day_boundary;
+        // Without a started day there is nothing to plan, and a day that is over needs no plan.
+        if self.day.needs_start() || logical_date(trigger.at, &self.tz, boundary) != Some(date) {
+            self.plan_trigger = None;
+            return;
+        }
+        // The plan counts what is stored.
+        self.save(now);
+        match planning::make_plan(&mut self.db, &self.config, &self.tz, date, trigger) {
+            Ok(Some((version, plan))) => {
+                let blocks: Vec<String> = plan.blocks.iter().map(Block::to_string).collect();
+                info!(
+                    version,
+                    reason = ?trigger.reason,
+                    blocks = blocks.join(", "),
+                    anytime = ?plan.anytime,
+                    "the day is planned"
+                );
+            }
+            Ok(None) => info!(reason = ?trigger.reason, "too late to plan the day again"),
+            Err(e) => {
+                // Once per streak: this runs every few seconds.
+                if !self.planning_failing {
+                    error!(reason = ?trigger.reason, "could not plan the day, will try again: {e:#}");
+                }
+                self.planning_failing = true;
+                return;
+            }
+        }
+        self.planning_failing = false;
+        self.plan_trigger = None;
     }
 
     /// Adds one reading to the spans. Returns whether that closed any.
@@ -521,6 +609,11 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
         if let Err(e) = self.db.record_event(now, SystemEvent::ConfigReload) {
             error!("could not record the config reload: {e}");
         }
+        self.plan_trigger = Some(Trigger {
+            reason: PlanReason::ConfigReload,
+            at: now,
+        });
+        self.plan_if_needed(now);
     }
 
     /// Looks the Uncategorized time of `today` up again in the rules. Returns how many stored
@@ -567,6 +660,15 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
                     self.day_known = false;
                     self.update_day(now());
                     info!(id, command = ?pending.command, "command carried out");
+                    self.plan_trigger = pending.command.ok().map(|command| Trigger {
+                        reason: match command {
+                            Command::StartDay { .. } => PlanReason::DayStart,
+                            Command::EndWorkday { .. } => PlanReason::WorkEnd,
+                            Command::Replan => PlanReason::Manual,
+                        },
+                        at: pending.created_at,
+                    });
+                    self.plan_if_needed(now());
                 }
                 Err(e) => {
                     self.db.fail_command(id, now(), &format!("{e:#}"))?;
@@ -586,6 +688,15 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
             .context("the time of the command is out of range")?;
         let stored = self.db.day_on(date).context("reading the day")?;
         Ok((date, commands::apply(command, at, date, stored)?))
+    }
+
+    /// Plans the rest of the day again, as the user asked at `at`.
+    pub fn replan(&mut self, at: i64) {
+        self.plan_trigger = Some(Trigger {
+            reason: PlanReason::Manual,
+            at,
+        });
+        self.plan_if_needed(at);
     }
 
     /// Saves the span still growing and records the stop.
@@ -611,6 +722,7 @@ impl<P: ActivityProbe, N: Notifier, Tz: TimeZone> Engine<P, N, Tz> {
                     // A click in the same second as the last reading only shows in the next one.
                     next_tick = next_tick.min(Instant::now() + Duration::from_secs(1));
                 }
+                Ok(Event::Replan { at }) => self.replan(at),
                 Ok(Event::ReloadConfig(config)) => {
                     self.reload(*config, now());
                     // Don't sit out the rest of a longer interval.
@@ -672,6 +784,13 @@ impl EngineHandle {
         }
     }
 
+    /// Plans the rest of the day again, as the user asked at `at`.
+    pub fn replan(&self, at: i64) {
+        if self.events.send(Event::Replan { at }).is_err() {
+            error!("the engine is not running, so the plan stays as it is");
+        }
+    }
+
     /// Makes the engine use `config` from now on.
     pub fn reload_config(&self, config: Config) {
         if self
@@ -727,7 +846,7 @@ mod tests {
     use lifescheduler_core::day::DayType;
     use lifescheduler_core::spans::DEVICE_OFF;
     use lifescheduler_core::time::ClockTime;
-    use lifescheduler_storage::{Command, send_command};
+    use lifescheduler_storage::{CommandOutcome, send_command};
 
     use super::*;
     use crate::platform::fake::{FakeNotifier, FakeProbe};
@@ -1323,7 +1442,7 @@ mod tests {
             [
                 (Some(t0 + 5), None),
                 failed(t0 + 5, "the day has already been started"),
-                failed(t0 + 5, "planning is not available yet"),
+                (Some(t0 + 5), None),
                 failed(t0 + 5, "unknown command \"make_tea\""),
                 (Some(t0 + 5), None),
             ]
@@ -1390,7 +1509,7 @@ mod tests {
         assert_eq!(
             outcomes(&engine),
             [
-                failed(t0 + 2, "planning is not available yet"),
+                failed(t0 + 2, "the day has not been started yet"),
                 (Some(t0 + 2), None),
                 (Some(t0 + 2), None),
             ]
@@ -2282,5 +2401,370 @@ mod tests {
         assert_eq!(reported.try_iter().collect::<Vec<bool>>(), [true]);
         late.tick(clock(21, 0));
         assert_eq!(reported.try_iter().collect::<Vec<bool>>(), [false]);
+    }
+
+    /// `hour`:`minute` local time on Monday, 21 December 2026.
+    fn monday(hour: i64, minute: i64) -> i64 {
+        clock(hour, minute) - 5 * 24 * HOUR
+    }
+
+    fn monday_date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()
+    }
+
+    /// An engine with a workday that began with the evening, at `at`.
+    fn evening_since(at: i64) -> TestEngine {
+        let mut engine = engine(at);
+        let command = Command::StartDay {
+            day_type: DayType::Workday,
+            priority: None,
+            work_done: true,
+        };
+        engine.db.add_command(at, &command).unwrap();
+        engine.run_commands(|| at + 1);
+        engine
+    }
+
+    /// `(logical date, version, reason)` of every plan, oldest first.
+    fn plans(engine: &TestEngine) -> Vec<(String, u32, String)> {
+        let mut stmt = engine
+            .db
+            .connection()
+            .prepare(
+                "SELECT logical_date, version, reason FROM plan ORDER BY logical_date, version",
+            )
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Why each plan of the only planned day was made, oldest first.
+    fn reasons(engine: &TestEngine) -> Vec<String> {
+        let plans = plans(engine);
+        for ((date, version, _), expected) in plans.iter().zip(1..) {
+            assert_eq!((date, *version), (&plans[0].0, expected));
+        }
+        plans.into_iter().map(|(_, _, reason)| reason).collect()
+    }
+
+    /// The blocks of the newest plan, like `20:00-21:00 dinner`.
+    fn blocks_on(engine: &TestEngine, date: NaiveDate) -> Vec<String> {
+        let time = |at| local_clock_time(at, &tz()).unwrap();
+        engine
+            .db
+            .latest_plan(date)
+            .unwrap()
+            .expect("the day has a plan")
+            .blocks
+            .into_iter()
+            .map(|block| {
+                Block {
+                    from: time(block.start_at),
+                    until: time(block.end_at),
+                    kind: block.kind,
+                }
+                .to_string()
+            })
+            .collect()
+    }
+
+    /// Stores time spent on `category`, as if it had been tracked.
+    fn spend(engine: &mut TestEngine, category: &str, from: i64, to: i64) {
+        let boundary = engine.config.settings.day_boundary;
+        let span = Span {
+            logical_date: logical_date(from, &tz(), boundary).unwrap(),
+            start_at: from,
+            end_at: to,
+            state: ActivityState::Active,
+            category: category.to_owned(),
+            exe: None,
+            title: None,
+            rule: None,
+        };
+        engine.db.save_spans(&[span]).unwrap();
+    }
+
+    const NO_NEW_PLANS: &str = "CREATE TRIGGER no_plans BEFORE INSERT ON plan
+                                BEGIN SELECT RAISE(ABORT, 'no'); END;";
+
+    #[test]
+    fn starting_the_day_makes_its_first_plan() {
+        let mut engine = engine(monday(18, 0));
+        start_the_day(&mut engine, DayType::Weekend, monday(18, 30));
+        assert_eq!(reasons(&engine), ["day_start"]);
+        assert_eq!(
+            blocks_on(&engine, monday_date())[1..],
+            [
+                "20:00-21:00 dinner",
+                "21:00-23:00 Games",
+                "23:00-23:30 English"
+            ]
+        );
+        let plan = engine.db.latest_plan(monday_date()).unwrap().unwrap();
+        assert_eq!(plan.created_at, monday(18, 30));
+        assert_eq!(plan.blocks[0].start_at, monday(18, 30));
+        run_ticks(&mut engine, monday(18, 31), monday(18, 33));
+        assert_eq!(reasons(&engine), ["day_start"]);
+    }
+
+    #[test]
+    fn turning_work_mode_off_plans_the_rest_of_the_evening_again() {
+        let mut engine = evening_since(monday(19, 15));
+        engine.set_work_mode(monday(19, 15) + 2, true);
+        run_ticks(&mut engine, monday(19, 16), monday(20, 30));
+        assert_eq!(reasons(&engine), ["day_start"]);
+        engine.set_work_mode(monday(20, 30), false);
+        assert_eq!(reasons(&engine), ["day_start", "work_mode_off"]);
+        assert_eq!(
+            blocks_on(&engine, monday_date()),
+            [
+                "19:15-20:00 LeetCode",
+                "20:00-21:00 dinner",
+                "21:00-22:00 Games",
+                "22:00-23:30 Projects",
+                "23:30-00:00 LeetCode",
+            ]
+        );
+    }
+
+    #[test]
+    fn ending_the_workday_plans_the_evening_from_what_was_really_done() {
+        let mut engine = workday_since(monday(9, 45));
+        engine.probe = leetcode();
+        run_ticks(&mut engine, monday(14, 0), monday(14, 45) + 2);
+        engine.db.add_command(monday(18, 10), &END_WORKDAY).unwrap();
+        engine.run_commands(|| monday(18, 10) + 1);
+        assert_eq!(reasons(&engine), ["day_start", "work_end"]);
+        assert_eq!(
+            blocks_on(&engine, monday_date())[4..],
+            [
+                "18:00-18:10 Projects",
+                "18:10-18:15 free",
+                "18:15-18:30 Projects",
+                "18:30-19:00 English",
+                "19:00-20:00 Projects",
+                "20:00-21:00 dinner",
+                "21:00-22:00 Games",
+                "22:00-23:30 Job prep",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_workday_that_ends_by_itself_is_planned_again() {
+        let mut engine = workday_since(monday(10, 0));
+        engine.tick(monday(20, 59));
+        assert_eq!(reasons(&engine), ["day_start"]);
+        engine.tick(monday(21, 0));
+        engine.tick(monday(21, 0) + 2);
+        assert_eq!(reasons(&engine), ["day_start", "work_end"]);
+    }
+
+    #[test]
+    fn a_workday_of_an_earlier_day_that_ends_late_gets_no_new_plan() {
+        let mut engine = workday_since(clock(10, 0));
+        engine.tick(clock(19, 30));
+        engine.tick(clock(33, 0));
+        assert_eq!(work_ended_at(&engine), Some(clock(21, 0)));
+        assert_eq!(reasons(&engine), ["day_start"]);
+    }
+
+    #[test]
+    fn a_reload_plans_again_with_the_new_config() {
+        let mut engine = evening_since(monday(18, 30));
+        let mut config = Config::built_in();
+        config.settings.bedtime = ClockTime::parse("23:00").unwrap();
+        config.settings.bedtime_final_nudge = config.settings.bedtime;
+        engine.reload(config, monday(20, 10));
+        assert_eq!(reasons(&engine), ["day_start", "config_reload"]);
+        assert_eq!(
+            blocks_on(&engine, monday_date()).last().unwrap(),
+            "22:00-23:00 Projects"
+        );
+    }
+
+    #[test]
+    fn the_user_can_ask_for_a_new_plan_from_the_tray_and_from_a_window() {
+        let mut engine = evening_since(monday(18, 30));
+        engine.replan(monday(19, 0));
+        assert_eq!(reasons(&engine), ["day_start", "manual"]);
+        let id = engine.db.add_command(monday(19, 30), &Command::Replan);
+        engine.run_commands(|| monday(19, 30) + 1);
+        assert_eq!(reasons(&engine), ["day_start", "manual", "manual"]);
+        assert_eq!(
+            engine.db.command_outcome(id.unwrap()).unwrap(),
+            CommandOutcome::Done
+        );
+    }
+
+    #[test]
+    fn nothing_is_planned_before_the_day_is_started() {
+        let mut engine = engine(monday(18, 0));
+        engine.set_work_mode(monday(18, 1), true);
+        engine.set_work_mode(monday(18, 2), false);
+        engine.reload(Config::built_in(), monday(18, 3));
+        engine.replan(monday(18, 4));
+        engine
+            .db
+            .add_command(monday(18, 5), &Command::Replan)
+            .unwrap();
+        engine.run_commands(|| monday(18, 5));
+        run_ticks(&mut engine, monday(18, 6), monday(18, 7));
+        assert_eq!(plans(&engine), []);
+        assert_eq!(
+            outcomes(&engine),
+            [failed(monday(18, 5), "the day has not been started yet")]
+        );
+        // What was asked for before doesn't come back.
+        start_the_day(&mut engine, DayType::Weekend, monday(18, 10));
+        engine.tick(monday(18, 11));
+        assert_eq!(reasons(&engine), ["day_start"]);
+    }
+
+    #[test]
+    fn from_bedtime_on_the_plan_stays_as_it_is() {
+        let mut engine = evening_since(monday(18, 30));
+        engine.replan(monday(23, 40));
+        engine.tick(monday(23, 41));
+        assert_eq!(reasons(&engine), ["day_start"]);
+    }
+
+    #[test]
+    fn a_plan_that_cannot_be_saved_is_tried_again() {
+        let mut engine = engine(monday(18, 30));
+        engine.db.connection().execute_batch(NO_NEW_PLANS).unwrap();
+        start_the_day(&mut engine, DayType::Weekend, monday(18, 30));
+        engine.tick(monday(18, 31));
+        assert_eq!(plans(&engine), []);
+        let drop = "DROP TRIGGER no_plans";
+        engine.db.connection().execute_batch(drop).unwrap();
+        engine.tick(monday(18, 32));
+        engine.tick(monday(18, 33));
+        assert_eq!(reasons(&engine), ["day_start"]);
+        let plan = engine.db.latest_plan(monday_date()).unwrap().unwrap();
+        assert_eq!(plan.blocks[0].start_at, monday(18, 30));
+    }
+
+    #[test]
+    fn a_restart_keeps_the_plan() {
+        let mut first = evening_since(monday(18, 30));
+        first.stop(monday(18, 40));
+        let mut second = engine_with(first.db, monday(19, 0));
+        run_ticks(&mut second, monday(19, 0), monday(19, 1));
+        assert_eq!(reasons(&second), ["day_start"]);
+    }
+
+    #[test]
+    fn a_started_day_without_a_plan_gets_one_when_the_app_starts() {
+        let mut first = evening_since(monday(18, 30));
+        first.stop(monday(18, 40));
+        first
+            .db
+            .connection()
+            .execute_batch("DELETE FROM plan_block; DELETE FROM plan;")
+            .unwrap();
+        let mut second = engine_with(first.db, monday(19, 0));
+        second.tick(monday(19, 0));
+        assert_eq!(reasons(&second), ["day_start"]);
+        assert_eq!(blocks_on(&second, monday_date())[0], "19:00-20:00 LeetCode");
+    }
+
+    #[test]
+    fn the_plan_counts_what_was_done_since_the_start_of_the_week() {
+        let mut engine = engine(monday(8, 0));
+        // The whole weekly target of Projects this week, and the one of LeetCode the week before.
+        spend(&mut engine, PROJECTS, monday(9, 0), monday(21, 0));
+        let day = 24 * HOUR;
+        spend(
+            &mut engine,
+            "LeetCode",
+            monday(9, 0) - day,
+            monday(13, 0) - day,
+        );
+        engine
+            .db
+            .add_command(monday(18, 30) + day, &start_day(DayType::Weekend))
+            .unwrap();
+        engine.run_commands(|| monday(18, 30) + day);
+        let tuesday = monday_date().succ_opt().unwrap();
+        assert!(blocks_on(&engine, tuesday)[0].ends_with("LeetCode"));
+        assert!(
+            blocks_on(&engine, tuesday)
+                .iter()
+                .all(|block| !block.ends_with(PROJECTS))
+        );
+    }
+
+    #[test]
+    fn only_games_since_their_time_began_are_taken_off() {
+        let mut engine = evening_since(monday(18, 30));
+        spend(&mut engine, "Games", monday(18, 40), monday(19, 40));
+        // Ten minutes of dinner and the first half of the hour for Games.
+        spend(&mut engine, "Games", monday(20, 50), monday(21, 30));
+        engine.set_work_mode(monday(21, 30), true);
+        engine.set_work_mode(monday(22, 0), false);
+        let games: Vec<String> = blocks_on(&engine, monday_date())
+            .into_iter()
+            .filter(|block| block.ends_with("Games"))
+            .collect();
+        assert_eq!(games, ["21:00-22:00 Games", "22:00-22:30 Games"]);
+    }
+
+    #[test]
+    fn a_day_off_keeps_its_task_in_a_new_plan() {
+        let mut engine = engine(monday(9, 0));
+        start_the_day(&mut engine, DayType::DayOff, monday(9, 0));
+        let first = engine.db.latest_plan(monday_date()).unwrap().unwrap();
+        assert_eq!(first.anytime.len(), 1);
+        spend(&mut engine, PROJECTS, monday(10, 0), monday(14, 0));
+        engine.replan(monday(15, 0));
+        let second = engine.db.latest_plan(monday_date()).unwrap().unwrap();
+        assert_eq!((second.version, second.anytime), (2, first.anytime));
+    }
+
+    #[test]
+    fn a_day_whose_start_is_carried_out_only_on_the_next_day_gets_no_plan() {
+        let boundary = clock(28, 0);
+        let mut engine = engine(boundary - 20);
+        engine
+            .db
+            .add_command(boundary - 1, &start_day(DayType::Weekend))
+            .unwrap();
+        engine.run_commands(|| boundary + 1);
+        assert_eq!(plans(&engine), []);
+    }
+
+    #[test]
+    fn whether_the_day_is_started_is_reported_when_it_changes() {
+        let (reports, reported) = mpsc::channel();
+        let mut engine = engine(monday(18, 0))
+            .on_status(move |status| reports.send(status.day_started).unwrap());
+        start_the_day(&mut engine, DayType::Weekend, monday(18, 30));
+        engine.tick(monday(28, 0));
+        let mut seen: Vec<bool> = reported.try_iter().collect();
+        seen.dedup();
+        assert_eq!(seen, [false, true, false]);
+    }
+
+    #[test]
+    fn the_thread_plans_again_when_it_is_told_to() {
+        let path = temp_db("replan");
+        let mut first = start_engine(
+            Db::open(&path).unwrap(),
+            Config::built_in(),
+            coding(),
+            monday(18, 30),
+        );
+        start_the_day(&mut first, DayType::Weekend, monday(18, 30));
+        let handle = spawn(first, || monday(18, 40)).unwrap();
+        handle.replan(monday(18, 40));
+        handle.stop(monday(18, 41));
+        let db = Db::open_read_only(&path).unwrap();
+        let plan = db.latest_plan(monday_date()).unwrap().unwrap();
+        assert_eq!((plan.version, plan.reason), (2, PlanReason::Manual));
+        drop(db);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

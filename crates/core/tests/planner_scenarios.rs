@@ -472,9 +472,10 @@ fn a_maximum_that_does_not_fit_the_step_is_rounded_down_to_it() {
     ] {
         let case = Case {
             config: default_with(&[(MAX, &format!("block_max_minutes = {max}"))]),
-            ..Case::workday(MONDAY, "22:00")
+            ..Case::workday(MONDAY, "18:30")
         };
-        assert_eq!(case.blocks()[0], first, "maximum {max}");
+        let after_games = case.blocks().into_iter().find(|b| b.starts_with("22:00"));
+        assert_eq!(after_games.as_deref(), Some(first), "maximum {max}");
     }
 }
 
