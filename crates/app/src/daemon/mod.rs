@@ -26,11 +26,12 @@ use crate::icon;
 use crate::logging;
 use crate::paths::AppPaths;
 use crate::platform::windows::activity_probe::WindowsProbe;
+use crate::platform::windows::autostart::WindowsAutostart;
 use crate::platform::windows::message_loop::{self, LoopHandle};
 use crate::platform::windows::notify::{self, WindowsNotifier};
 use crate::platform::windows::session::{SessionEvent, SessionWatcher};
 use crate::platform::windows::single_instance::{DAEMON_MUTEX_NAME, SingleInstance};
-use crate::platform::{ClickAction, Notification, Notifier};
+use crate::platform::{Autostart, ClickAction, Notification, Notifier};
 use crate::ui;
 
 /// Runs the daemon until *Quit* is chosen. If another copy is already running, shows the window
@@ -65,6 +66,8 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
     let config_problem = loaded.error.as_ref().map(|e| e.summary.as_str());
     let mut tray = Tray::new(&tray::tooltip(config_problem))?;
     let main_loop = LoopHandle::current();
+    let autostart = WindowsAutostart::for_this_exe()?;
+    let mut starts_with_windows = prepare_autostart(&autostart);
 
     let probe = WindowsProbe::default();
     // The engine knows what the menu should show, but only this thread can change the menu.
@@ -101,6 +104,7 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
         tray.allow_replan(day_started.load(Ordering::Relaxed));
         let work_mode = work_mode.load(Ordering::Relaxed);
         tray.show_work_mode(work_mode);
+        tray.show_start_with_windows(starts_with_windows);
         while let Some(choice) = tray.next_choice() {
             info!(?choice, "chosen from the tray");
             match choice {
@@ -113,6 +117,10 @@ fn start(paths: &AppPaths) -> anyhow::Result<()> {
                 TrayChoice::Replan => engine.replan(now()),
                 TrayChoice::ReloadConfig => reload(&paths.config_file, &engine, &tray, &notifier),
                 TrayChoice::OpenConfigFile => open_config_file(&paths.config_file),
+                TrayChoice::StartWithWindows => {
+                    starts_with_windows = switch_autostart(&autostart, !starts_with_windows);
+                    tray.show_start_with_windows(starts_with_windows);
+                }
                 TrayChoice::Quit => {
                     if let Err(e) = main_loop.quit() {
                         error!("could not stop the message loop: {e}");
@@ -156,6 +164,38 @@ fn watch_session(engine: EngineHandle, main_loop: LoopHandle) -> anyhow::Result<
         engine.system_event(now(), event);
     })
     .context("creating the window that hears about lock, sleep and shutdown")
+}
+
+/// Turns starting with Windows on the first time the app runs, and later makes sure that Windows
+/// starts the exe that is running now, in case it was moved. Returns whether it is on.
+fn prepare_autostart(autostart: &impl Autostart) -> bool {
+    match should_turn_on(autostart) {
+        Ok(true) => switch_autostart(autostart, true),
+        Ok(false) => false,
+        Err(e) => {
+            warn!("leaving starting with Windows as it is: {e:#}");
+            false
+        }
+    }
+}
+
+/// Whether a start of the app has to turn starting with Windows on. Not if the user turned it off,
+/// here or in Task Manager.
+fn should_turn_on(autostart: &impl Autostart) -> anyhow::Result<bool> {
+    Ok(!autostart.was_set()? || autostart.is_enabled()?)
+}
+
+/// Turns starting with Windows on or off and returns whether it is on now.
+fn switch_autostart(autostart: &impl Autostart, on: bool) -> bool {
+    if let Err(e) = autostart.set(on) {
+        error!(on, "could not change starting with Windows: {e:#}");
+    }
+    let is_enabled = autostart.is_enabled().unwrap_or_else(|e| {
+        warn!("could not read whether the app starts with Windows: {e:#}");
+        false
+    });
+    info!(on = is_enabled, "starting with Windows");
+    is_enabled
 }
 
 /// Creates the config file with the defaults if there is none.
@@ -263,7 +303,7 @@ mod tests {
     use lifescheduler_core::config::DEFAULT_CONFIG_TOML;
 
     use super::*;
-    use crate::platform::fake::FakeNotifier;
+    use crate::platform::fake::{FakeAutostart, FakeNotifier};
 
     /// A config file in a folder of its own, removed again afterwards.
     struct TestConfig {
@@ -376,5 +416,65 @@ mod tests {
         let loaded = load_config(&config.path, &notifier);
         assert_eq!(loaded.config.settings.bedtime.to_string(), "23:45");
         assert_eq!(*notifier.shown.borrow(), []);
+    }
+
+    #[test]
+    fn the_first_start_turns_starting_with_windows_on() {
+        let autostart = FakeAutostart::default();
+        assert!(prepare_autostart(&autostart));
+        assert!(autostart.enabled.get());
+    }
+
+    #[test]
+    fn once_turned_off_it_stays_off_at_later_starts() {
+        let autostart = FakeAutostart::default();
+        prepare_autostart(&autostart);
+        assert!(!switch_autostart(&autostart, false));
+        for _ in 0..2 {
+            assert!(!prepare_autostart(&autostart));
+        }
+        // Not even an attempt: that would undo switching it off in Task Manager.
+        assert_eq!(*autostart.calls.borrow(), [true, false]);
+    }
+
+    #[test]
+    fn while_it_is_on_every_start_sets_it_again_for_the_running_exe() {
+        let autostart = FakeAutostart::default();
+        for _ in 0..3 {
+            assert!(prepare_autostart(&autostart));
+        }
+        assert_eq!(*autostart.calls.borrow(), [true, true, true]);
+    }
+
+    #[test]
+    fn switching_starting_with_windows_returns_the_new_state() {
+        let autostart = FakeAutostart::default();
+        for on in [true, false, true] {
+            assert_eq!(switch_autostart(&autostart, on), on);
+            assert_eq!(autostart.enabled.get(), on);
+        }
+    }
+
+    #[test]
+    fn a_failed_switch_returns_what_is_really_set() {
+        for on in [true, false] {
+            let autostart = FakeAutostart {
+                read_only: true,
+                ..FakeAutostart::default()
+            };
+            autostart.enabled.set(on);
+            assert_eq!(switch_autostart(&autostart, !on), on);
+            assert_eq!(*autostart.calls.borrow(), [!on]);
+        }
+    }
+
+    #[test]
+    fn a_start_changes_nothing_if_the_state_cannot_be_read() {
+        let autostart = FakeAutostart {
+            unreadable: true,
+            ..FakeAutostart::default()
+        };
+        assert!(!prepare_autostart(&autostart));
+        assert!(autostart.calls.borrow().is_empty());
     }
 }

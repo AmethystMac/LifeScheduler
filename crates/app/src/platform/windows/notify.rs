@@ -8,17 +8,19 @@ use ::windows::Foundation::TypedEventHandler;
 use ::windows::UI::Notifications::{
     ToastFailedEventArgs, ToastNotification, ToastNotificationManager,
 };
-use ::windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 use ::windows::core::HSTRING;
 use anyhow::Context;
 use tracing::warn;
 
+use crate::platform::windows::registry;
 use crate::platform::{ClickAction, Notification, Notifier};
 
 /// Identifies the app to Windows, which keeps the user's notification settings under this name.
 const APP_ID: &str = "LifeScheduler";
 /// The name shown on notifications.
 const DISPLAY_NAME: &str = "LifeScheduler";
+/// Where Windows looks up the name and icon of an app.
+const APP_IDS_KEY: &str = r"Software\Classes\AppUserModelId";
 
 /// Shows notifications as Windows toasts.
 #[derive(Clone)]
@@ -71,30 +73,11 @@ pub fn register(icon: &Path) -> ::windows::core::Result<()> {
 }
 
 fn register_as(app_id: &str, name: &str, icon: &Path) -> ::windows::core::Result<()> {
-    let key = HSTRING::from(format!(r"Software\Classes\AppUserModelId\{app_id}"));
-    for (value, data) in [
-        ("DisplayName", HSTRING::from(name)),
-        ("IconUri", HSTRING::from(icon)),
-        // Fully transparent; otherwise Windows puts a coloured square behind the icon.
-        ("IconBackgroundColor", HSTRING::from("0")),
-    ] {
-        // The registry wants the size in bytes, including the closing zero.
-        let bytes = (data.len() + 1) * size_of::<u16>();
-        // SAFETY: an HSTRING points at `len` UTF-16 units followed by a zero, so `bytes` bytes
-        // are readable; all strings outlive the call.
-        unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                &key,
-                &HSTRING::from(value),
-                REG_SZ.0,
-                Some(data.as_ptr().cast()),
-                bytes as u32,
-            )
-        }
-        .ok()?;
-    }
-    Ok(())
+    let key = format!(r"{APP_IDS_KEY}\{app_id}");
+    registry::set_string(&key, "DisplayName", &HSTRING::from(name))?;
+    registry::set_string(&key, "IconUri", &HSTRING::from(icon))?;
+    // Fully transparent; otherwise Windows puts a coloured square behind the icon.
+    registry::set_string(&key, "IconBackgroundColor", &HSTRING::from("0"))
 }
 
 /// The toast for `notification`, not shown yet and without its click.
@@ -140,12 +123,10 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use ::windows::Data::Xml::Dom::XmlDocument;
-    use ::windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW,
-    };
     use ::windows::core::HSTRING;
 
     use super::*;
+    use crate::platform::windows::registry::testing::{TestKey, string};
 
     /// `toast_xml` as Windows reads it.
     fn parsed(title: &str, body: &str) -> XmlDocument {
@@ -214,54 +195,15 @@ mod tests {
         }
     }
 
-    /// A registration under a name of its own, removed again afterwards.
-    struct TestApp(String);
-
-    impl TestApp {
-        fn new(test: &str) -> Self {
-            Self(format!("LifeScheduler.Test.{test}.{}", std::process::id()))
-        }
-
-        fn key(&self) -> HSTRING {
-            HSTRING::from(format!(r"Software\Classes\AppUserModelId\{}", self.0))
-        }
-
-        fn value(&self, name: &str) -> String {
-            let mut buffer = [0u16; 512];
-            let mut bytes = size_of_val(&buffer) as u32;
-            // SAFETY: `buffer` is writable for `bytes` bytes, and both outlive the call.
-            unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    &self.key(),
-                    &HSTRING::from(name),
-                    RRF_RT_REG_SZ,
-                    None,
-                    Some(buffer.as_mut_ptr().cast()),
-                    Some(&mut bytes),
-                )
-            }
-            .ok()
-            .unwrap();
-            // The size includes the closing zero.
-            String::from_utf16(&buffer[..bytes as usize / 2 - 1]).unwrap()
-        }
-    }
-
-    impl Drop for TestApp {
-        fn drop(&mut self) {
-            // SAFETY: deletes only this test's own key; the name outlives the call.
-            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &self.key()) };
-        }
-    }
-
     #[test]
     fn registering_stores_the_name_and_icon_and_can_be_repeated() {
-        let app = TestApp::new("register");
-        register_as(&app.0, "Old name", Path::new(r"C:\old.png")).unwrap();
+        let key = TestKey::under(APP_IDS_KEY, "register");
+        let app_id = key.0.rsplit('\\').next().unwrap();
+        register_as(app_id, "Old name", Path::new(r"C:\old.png")).unwrap();
         let icon = r"C:\Users\Zoë\AppData\Roaming\LifeScheduler\icon.png";
-        register_as(&app.0, "LifeScheduler", Path::new(icon)).unwrap();
-        assert_eq!(app.value("DisplayName"), "LifeScheduler");
-        assert_eq!(app.value("IconUri"), icon);
+        register_as(app_id, "LifeScheduler", Path::new(icon)).unwrap();
+        let name = string(&key.0, "DisplayName");
+        assert_eq!(name.as_deref(), Some("LifeScheduler"));
+        assert_eq!(string(&key.0, "IconUri").as_deref(), Some(icon));
     }
 }

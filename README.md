@@ -52,6 +52,21 @@ On first run the app creates `%APPDATA%\LifeScheduler\` with:
 It also registers its name and icon for notifications under
 `HKEY_CURRENT_USER\Software\Classes\AppUserModelId\LifeScheduler`.
 
+## Starting with Windows
+
+The app starts by itself when you log in. It turns this on once, the first time it runs. Untick *Start with
+Windows* in the tray menu to turn it off; it then stays off.
+
+- While it is on, Windows starts the copy of the app that you ran last. So you can move the exe or switch
+  from a debug to a release build: just start it once from its new place.
+- If you switch the app off under *Startup apps* in Task Manager, it stays off too. The check mark shows that
+  the next time the app starts, and ticking it switches the app on there again.
+- The entry is `LifeScheduler` under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`. That it
+  was turned on or off before is remembered under `HKEY_CURRENT_USER\Software\LifeScheduler`. To get rid of the
+  app, untick the item before you delete the exe.
+
+## The icon and the window
+
 Only one copy runs at a time. Starting the app again while it is running opens its window.
 
 Left-click the tray icon to open the window, or to bring it to the front if it is already open. It
@@ -165,6 +180,7 @@ Right-click the icon for the menu:
 | *Replan from now* | Plans the rest of the day again. Greyed out until the day is started. |
 | *Reload config* | Uses your edited `config.toml` without a restart, and sorts today's Uncategorized time again with the new rules. Time that already has a category doesn't change. If the file has a mistake, the app keeps the config it was using and a notification shows the first problem; click it to open the file. The icon's tooltip shows the problem too, and the log lists them all. |
 | *Open config file* | Opens `config.toml` in Notepad. |
+| *Start with Windows* | Turns starting at login on or off. The check mark shows whether it is on. |
 | *Quit* | Saves and stops tracking. |
 
 ## Test and lint

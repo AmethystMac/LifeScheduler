@@ -1,11 +1,11 @@
 //! Scripted stand-ins for the operating system, for tests.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use lifescheduler_core::activity::Sample;
 
-use super::{ActivityProbe, Notification, Notifier};
+use super::{ActivityProbe, Autostart, Notification, Notifier};
 
 /// Reports whatever the test last told it to.
 #[derive(Debug)]
@@ -60,6 +60,38 @@ impl Notifier for FakeNotifier {
     fn show(&self, notification: &Notification) -> anyhow::Result<()> {
         self.shown.borrow_mut().push(notification.clone());
         anyhow::ensure!(!self.broken, "the fake notifier is broken");
+        Ok(())
+    }
+}
+
+/// Remembers whether the app starts at login, and every attempt to change that.
+#[derive(Debug, Default)]
+pub struct FakeAutostart {
+    pub enabled: Cell<bool>,
+    pub was_set: Cell<bool>,
+    pub calls: RefCell<Vec<bool>>,
+    /// Makes every question fail.
+    pub unreadable: bool,
+    /// Makes every attempt to change it fail, after remembering it.
+    pub read_only: bool,
+}
+
+impl Autostart for FakeAutostart {
+    fn is_enabled(&self) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.unreadable, "the fake autostart is unreadable");
+        Ok(self.enabled.get())
+    }
+
+    fn was_set(&self) -> anyhow::Result<bool> {
+        anyhow::ensure!(!self.unreadable, "the fake autostart is unreadable");
+        Ok(self.was_set.get())
+    }
+
+    fn set(&self, on: bool) -> anyhow::Result<()> {
+        self.calls.borrow_mut().push(on);
+        anyhow::ensure!(!self.read_only, "the fake autostart is read-only");
+        self.enabled.set(on);
+        self.was_set.set(true);
         Ok(())
     }
 }

@@ -45,3 +45,15 @@ pub trait Notifier {
     /// Hands `notification` to the system, which decides when and whether it pops up.
     fn show(&self, notification: &Notification) -> anyhow::Result<()>;
 }
+
+/// Starts the app when the user logs in.
+pub trait Autostart {
+    /// Whether the app really starts at the next login.
+    fn is_enabled(&self) -> anyhow::Result<bool>;
+
+    /// Whether `set` was ever used, also by an earlier run of the app.
+    fn was_set(&self) -> anyhow::Result<bool>;
+
+    /// Turns it on for the exe that is running now, or off.
+    fn set(&self, on: bool) -> anyhow::Result<()>;
+}

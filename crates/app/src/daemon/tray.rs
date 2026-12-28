@@ -50,6 +50,8 @@ pub enum TrayChoice {
     Replan,
     ReloadConfig,
     OpenConfigFile,
+    /// Start the app at login, or no longer.
+    StartWithWindows,
     Quit,
 }
 
@@ -101,6 +103,11 @@ impl Tray {
         self.menu.show_work_mode(on);
     }
 
+    /// Puts the check mark at *Start with Windows*, or takes it away.
+    pub fn show_start_with_windows(&self, on: bool) {
+        self.menu.show_start_with_windows(on);
+    }
+
     /// Lets the user choose *Replan from now*, or greys it out.
     pub fn allow_replan(&self, allow: bool) {
         self.menu.allow_replan(allow);
@@ -125,6 +132,7 @@ struct TrayMenu {
     work_mode: CheckMenuItem,
     /// Greyed out while there is no plan to change.
     replan: MenuItem,
+    start_with_windows: CheckMenuItem,
 }
 
 /// Where the next step of the day goes, *Start day…* or *End workday…*: right after *Open Today*.
@@ -189,6 +197,14 @@ impl TrayMenu {
         choices.push((start_day.item.id().clone(), TrayChoice::StartDay));
         let end_workday = OptionalItem::new("End workday…");
         choices.push((end_workday.item.id().clone(), TrayChoice::EndWorkday));
+        let start_with_windows = CheckMenuItem::new("Start with Windows", true, false, None);
+        let before_quit = menu.items().len() - 1;
+        menu.insert(&start_with_windows, before_quit)
+            .context("adding Start with Windows to the tray menu")?;
+        choices.push((
+            start_with_windows.id().clone(),
+            TrayChoice::StartWithWindows,
+        ));
         Ok(Self {
             menu,
             choices,
@@ -196,15 +212,16 @@ impl TrayMenu {
             end_workday,
             work_mode,
             replan,
+            start_with_windows,
         })
     }
 
-    /// Windows flips the check mark by itself on every click, so what counts is what is shown and
-    /// not what was asked for last.
     fn show_work_mode(&self, on: bool) {
-        if self.work_mode.is_checked() != on {
-            self.work_mode.set_checked(on);
-        }
+        show_check_mark(&self.work_mode, on);
+    }
+
+    fn show_start_with_windows(&self, on: bool) {
+        show_check_mark(&self.start_with_windows, on);
     }
 
     fn allow_replan(&self, allow: bool) {
@@ -219,6 +236,14 @@ impl TrayMenu {
 
     fn offer_end_workday(&mut self, offer: bool) -> anyhow::Result<()> {
         self.end_workday.offer(&self.menu, offer)
+    }
+}
+
+/// Windows flips the check mark by itself on every click, so what counts is what is shown and not
+/// what was asked for last.
+fn show_check_mark(item: &CheckMenuItem, on: bool) {
+    if item.is_checked() != on {
+        item.set_checked(on);
     }
 }
 
@@ -307,6 +332,7 @@ mod tests {
             "Replan from now",
             "Reload config",
             "Open config file",
+            "Start with Windows",
             "Quit",
         ];
         let with = [
@@ -316,6 +342,7 @@ mod tests {
             "Replan from now",
             "Reload config",
             "Open config file",
+            "Start with Windows",
             "Quit",
         ];
         let mut menu = TrayMenu::new().unwrap();
@@ -355,6 +382,7 @@ mod tests {
                 "Replan from now",
                 "Reload config",
                 "Open config file",
+                "Start with Windows",
                 "Quit",
             ]);
             expected
@@ -426,6 +454,27 @@ mod tests {
             menu.work_mode.set_checked(flipped);
             menu.show_work_mode(on);
             assert_eq!(menu.work_mode.is_checked(), on, "flipped to {flipped}");
+        }
+    }
+
+    #[test]
+    fn choosing_start_with_windows_is_understood() {
+        let menu = TrayMenu::new().unwrap();
+        let mut chosen = [menu.start_with_windows.id().clone()].into_iter();
+        assert_eq!(
+            next_choice(std::iter::empty(), &mut chosen, &menu.choices),
+            Some(TrayChoice::StartWithWindows)
+        );
+    }
+
+    #[test]
+    fn the_check_mark_at_start_with_windows_is_right_even_after_a_click_flipped_it() {
+        let menu = TrayMenu::new().unwrap();
+        for (flipped, on) in [(true, true), (false, true), (false, false), (true, false)] {
+            menu.start_with_windows.set_checked(flipped);
+            menu.show_start_with_windows(on);
+            assert_eq!(menu.start_with_windows.is_checked(), on, "to {flipped}");
+            assert!(!menu.work_mode.is_checked());
         }
     }
 
