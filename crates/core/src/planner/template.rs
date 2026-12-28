@@ -41,7 +41,7 @@ pub enum Preference {
     /// Whatever comes first in the order of the day.
     Priority,
     Category(String),
-    /// The categories of this group share it.
+    /// One of the categories of this group.
     Group(String),
 }
 

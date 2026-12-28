@@ -115,7 +115,7 @@ default = ["Projects", "LeetCode", "Job prep", "English", "Japanese", "Hindi", "
 #   minutes = 60 : instead of a time range, a task you can do at any time of the day
 #   slot = {}                         -> filled by priority
 #   slot = { prefer = "LeetCode" }    -> goes to that category if it still needs time today
-#   slot = { prefer_group = "..." }   -> shared between that group's categories
+#   slot = { prefer_group = "..." }   -> goes to one category of that group, the same way
 #   allowance = "Games"               -> the allowance for this day type
 #   free = true                       -> not planned (still tracked), like any time not listed here
 #   work = true                       -> working hours; open for tasks once the workday has ended
