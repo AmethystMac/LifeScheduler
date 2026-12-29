@@ -1,2 +1,7 @@
 allow-unwrap-in-tests = true
 allow-print-in-tests = true
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "the app never touches the network" },
+    { path = "std::net::TcpListener", reason = "the app never touches the network" },
+    { path = "std::net::UdpSocket", reason = "the app never touches the network" },
+]

@@ -186,13 +186,30 @@ Right-click the icon for the menu:
 ## Test and lint
 
 ```powershell
-./scripts/check.ps1              # fmt check + clippy (warnings are errors) + all tests
+./scripts/check.ps1              # fmt check + clippy (warnings are errors) + all tests + script tests
 cargo test                       # all tests
 cargo test -p lifescheduler-core # one crate
 cargo fmt                        # format the code
 ```
 
 CI runs the same checks on `windows-latest` for every push and pull request to `main`.
+
+One of the tests fails if a crate made for networking, or a networking part of the Windows API, gets into
+the build. Clippy refuses `std::net` in the app's own code.
+
+## Measure memory, CPU and connections
+
+```powershell
+./scripts/measure.ps1            # measure the running app until Ctrl+C, then show the summary
+./scripts/measure.ps1 -Hours 12  # stop by itself after 12 hours
+./scripts/measure.ps1 -Summary   # show the summary of the newest measurement again
+```
+
+Start the app first, preferably the release build, because that is the one for daily use. Every 10 seconds
+the script notes the memory, CPU time, connections and loaded network DLLs of the tray app and of the window
+in `target\measure\`. It doesn't store window titles. The goals for the tray app are a median of at most
+30 MB of memory (working set) and less than 1 % CPU, and neither process may have a connection. About 9 MB of
+that are DLLs that Windows loads with the first notification. While the PC sleeps, nothing is counted.
 
 ## Layout
 
