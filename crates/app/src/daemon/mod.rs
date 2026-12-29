@@ -8,7 +8,7 @@ mod scheduler;
 mod tray;
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -281,8 +281,8 @@ fn create_notifier(paths: &AppPaths) -> WindowsNotifier {
 /// Shows the window in a process of its own, on `page` or as it was. That process sees to it that
 /// only one window is open.
 fn open_window(page: Option<Page>) {
-    let started =
-        std::env::current_exe().and_then(|exe| Command::new(exe).args(cli::ui_args(page)).spawn());
+    let started = std::env::current_exe()
+        .and_then(|exe| start_program(Command::new(exe).args(cli::ui_args(page))));
     if let Err(e) = started {
         error!(?page, "could not open the window: {e}");
     }
@@ -291,9 +291,21 @@ fn open_window(page: Option<Page>) {
 /// Handles *Open config file*. Uses Notepad because Windows often has no app set for `.toml`.
 fn open_config_file(path: &Path) {
     write_config_if_missing(path);
-    if let Err(e) = Command::new("notepad.exe").arg(path).spawn() {
+    if let Err(e) = start_program(Command::new("notepad.exe").arg(path)) {
         error!(path = %path.display(), "could not open the config in Notepad: {e}");
     }
+}
+
+/// Starts another program and doesn't wait for it.
+fn start_program(command: &mut Command) -> std::io::Result<()> {
+    // By default the program would get copies of the app's own input and output. Some terminals, like
+    // Git Bash, start the app with one that can't be copied, and then Windows starts nothing at all.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
 }
 
 #[cfg(test)]
@@ -343,6 +355,35 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// Tells the copy of the test program that the test below starts what to do.
+    const STARTER_VARIABLE: &str = "LIFESCHEDULER_TEST_STARTER";
+
+    #[test]
+    fn a_started_program_does_not_get_the_input_and_output_of_the_app() {
+        let test_program = std::env::current_exe().unwrap();
+        if std::env::var_os(STARTER_VARIABLE).is_some() {
+            // This is the copy, in the role of the app. The first program writes to its output and
+            // the second one to its error output.
+            start_program(Command::new(&test_program).arg("--list")).unwrap();
+            start_program(Command::new(&test_program).arg("--no-such-option")).unwrap();
+            return;
+        }
+
+        let name = "a_started_program_does_not_get_the_input_and_output_of_the_app";
+        // Waits until nobody can write to the copy's output any more, also not what it started.
+        let copy = Command::new(&test_program)
+            .args(["--exact", &format!("daemon::tests::{name}")])
+            .env(STARTER_VARIABLE, "1")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&copy.stdout);
+        let errors = String::from_utf8_lossy(&copy.stderr);
+        assert!(copy.status.success(), "{output}{errors}");
+        assert!(output.contains("1 passed"), "{output}");
+        assert!(!output.contains(": test"), "{output}");
+        assert_eq!(errors, "");
     }
 
     #[test]
