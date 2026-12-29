@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "lifescheduler-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "lifescheduler-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "regex",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "lifescheduler-storage"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "lifescheduler-core",
